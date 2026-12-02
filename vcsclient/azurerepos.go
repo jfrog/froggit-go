@@ -787,7 +787,7 @@ func (client *AzureReposClient) CreateBranch(ctx context.Context, owner, reposit
 	return getUnsupportedInAzureError("create branch")
 }
 
-func (client *AzureReposClient) AllowWorkflows(ctx context.Context, owner string) error {
+func (client *AzureReposClient) AllowWorkflows(ctx context.Context, owner string, repoID int64) error {
 	return getUnsupportedInAzureError("allow workflows")
 }
 

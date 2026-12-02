@@ -951,7 +951,7 @@ func (client *BitbucketCloudClient) CreateBranch(ctx context.Context, owner, rep
 	return errBitbucketCreateBranchNotSupported
 }
 
-func (client *BitbucketCloudClient) AllowWorkflows(ctx context.Context, owner string) error {
+func (client *BitbucketCloudClient) AllowWorkflows(ctx context.Context, owner string, repoID int64) error {
 	return errBitbucketAllowWorkflowsNotSupported
 }
 

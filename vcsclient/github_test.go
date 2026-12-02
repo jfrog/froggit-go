@@ -18,19 +18,91 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-github/v74/github"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/jfrog/froggit-go/vcsutils"
 )
 
 const (
-	testSarifScanContent = "{\n    \"version\": \"2.1.0\",\n    \"$schema\": \"https://json.schemastore.org/sarif-2.1.0-rtm.5.json\",\n    \"runs\": [\n      {\n        \"tool\": {\n          \"driver\": {\n            \"informationUri\": \"https://jfrog.com/xray/\",\n            \"name\": \"Xray\",\n            \"rules\": [\n              {\n                \"id\": \"XRAY-174176\",\n                \"shortDescription\": null,\n                \"fullDescription\": {\n                  \"text\": \"json Package for Node.js lib/json.js _parseString() Function -d Argument Handling Local Code Execution Weakness\"\n                },\n                \"properties\": {\n                  \"security-severity\": \"8\"\n                }\n              }\n            ]\n          }\n        },\n        \"results\": [\n          {\n            \"ruleId\": \"XRAY-174176\",\n            \"ruleIndex\": 1,\n            \"message\": {\n              \"text\": \"json 9.0.6. Fixed in Versions: [11.0.0]\"\n            },\n            \"locations\": [\n              {\n                \"physicalLocation\": {\n                  \"artifactLocation\": {\n                    \"uri\": \"package.json\"\n                  }\n                }\n              }\n            ]\n          }\n        ]\n      }\n    ]\n  }"
-	mockOrgSecret        = "my-mock-secret"
+	testSarifScanContent                     = "{\n    \"version\": \"2.1.0\",\n    \"$schema\": \"https://json.schemastore.org/sarif-2.1.0-rtm.5.json\",\n    \"runs\": [\n      {\n        \"tool\": {\n          \"driver\": {\n            \"informationUri\": \"https://jfrog.com/xray/\",\n            \"name\": \"Xray\",\n            \"rules\": [\n              {\n                \"id\": \"XRAY-174176\",\n                \"shortDescription\": null,\n                \"fullDescription\": {\n                  \"text\": \"json Package for Node.js lib/json.js _parseString() Function -d Argument Handling Local Code Execution Weakness\"\n                },\n                \"properties\": {\n                  \"security-severity\": \"8\"\n                }\n              }\n            ]\n          }\n        },\n        \"results\": [\n          {\n            \"ruleId\": \"XRAY-174176\",\n            \"ruleIndex\": 1,\n            \"message\": {\n              \"text\": \"json 9.0.6. Fixed in Versions: [11.0.0]\"\n            },\n            \"locations\": [\n              {\n                \"physicalLocation\": {\n                  \"artifactLocation\": {\n                    \"uri\": \"package.json\"\n                  }\n                }\n              }\n            ]\n          }\n        ]\n      }\n    ]\n  }"
+	mockOrgSecret                            = "my-mock-secret"
+	allowWorkflowsRepoID               int64 = 42
+	allowWorkflowsPermsPath                  = "/orgs/jfrog/actions/permissions"
+	allowWorkflowsSelectedPath               = allowWorkflowsPermsPath + "/selected-actions"
+	allowWorkflowsGetPerms                   = "GET " + allowWorkflowsPermsPath
+	allowWorkflowsPutPerms                   = "PUT " + allowWorkflowsPermsPath
+	allowWorkflowsGetSelected                = "GET " + allowWorkflowsSelectedPath
+	allowWorkflowsPutSelected                = "PUT " + allowWorkflowsSelectedPath
+	allowWorkflowsAddRepo                    = "PUT " + allowWorkflowsPermsPath + "/repositories/42"
+	allowWorkflowsCallNone                   = allowWorkflowsPutPerms + ` {"enabled_repositories":"none"}`
+	allowWorkflowsCallSwitch                 = allowWorkflowsPutPerms + ` {"enabled_repositories":"selected"}`
+	allowWorkflowsCallSelSel                 = allowWorkflowsPutPerms + ` {"allowed_actions":"selected","enabled_repositories":"selected"}`
+	allowWorkflowsCallSelLocal               = allowWorkflowsPutPerms + ` {"allowed_actions":"local_only","enabled_repositories":"selected"}`
+	allowWorkflowsCallAllSel                 = allowWorkflowsPutPerms + ` {"allowed_actions":"selected","enabled_repositories":"all"}`
+	allowWorkflowsCallAllLocal               = allowWorkflowsPutPerms + ` {"allowed_actions":"local_only","enabled_repositories":"all"}`
+	allowWorkflowsCallFresh                  = allowWorkflowsPutSelected + ` {"github_owned_allowed":false,"patterns_allowed":["actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`
+	allowWorkflowsCallMerged                 = allowWorkflowsPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["org/tool@v1","actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`
+	allowWorkflowsCallOriginal               = allowWorkflowsPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["org/tool@v1"],"verified_allowed":false}`
+	allowWorkflowsCallEmptyMerged            = allowWorkflowsPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`
+	allowWorkflowsCallEmptyOriginal          = allowWorkflowsPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":[],"verified_allowed":false}`
+	allowWorkflowsStoredBody                 = `{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["org/tool@v1"]}`
+	allowWorkflowsDefaultAttemptLimit        = 100 * time.Millisecond
+	allowWorkflowsDefaultRollbackLimit       = 5 * time.Second
+	allowWorkflowsHoldSafetyLimit            = 5 * time.Second
+	allowWorkflowsRefusedBody                = `{"message":"refused"}`
 )
+
+var (
+	allowWorkflowsStored        = allowWorkflowsReply{body: allowWorkflowsStoredBody}
+	allowWorkflowsErr5          = allowWorkflowsReply{status: http.StatusInternalServerError, body: `{"message":"boom"}`}
+	allowWorkflowsRefused       = allowWorkflowsReply{status: http.StatusForbidden, body: allowWorkflowsRefusedBody}
+	allowWorkflowsUnprocessable = allowWorkflowsReply{status: http.StatusUnprocessableEntity, body: allowWorkflowsRefusedBody}
+	allowWorkflowsHold          = allowWorkflowsReply{hold: true}
+	allowWorkflowsRateLimit     = allowWorkflowsReply{
+		status:  http.StatusForbidden,
+		body:    `{"message":"API rate limit exceeded"}`,
+		headers: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)},
+	}
+)
+
+type allowWorkflowsReply struct {
+	status  int
+	body    string
+	headers map[string]string
+	hold    bool
+	cancel  bool
+}
+
+type allowWorkflowsReplies map[string][]allowWorkflowsReply
+
+type allowWorkflowsCase struct {
+	name            string
+	replies         allowWorkflowsReplies
+	want            []string
+	msgs            []string
+	wantStatus      int
+	wantIs          error
+	wantRate        bool
+	owner           string
+	repoID          int64
+	attemptTimeout  time.Duration
+	rollbackTimeout time.Duration
+	deadline        time.Duration
+}
+
+type allowWorkflowsRecorder struct {
+	t       *testing.T
+	mu      sync.Mutex
+	calls   []string
+	replies allowWorkflowsReplies
+	cancel  context.CancelFunc
+}
 
 func TestGitHubClient_Connection(t *testing.T) {
 	ctx := context.Background()
@@ -1214,17 +1286,6 @@ func TestGitHubClient_CreateBranch(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestGitHubClient_AllowWorkflows(t *testing.T) {
-	ctx := context.Background()
-	client, cleanUp := createServerAndClient(t, vcsutils.GitHub, false, nil, fmt.Sprintf("/orgs/%v/actions/permissions", owner), createGitHubHandler)
-	defer cleanUp()
-	err := client.AllowWorkflows(ctx, owner)
-	assert.NoError(t, err)
-	client = createBadGitHubClient(t)
-	err = client.AllowWorkflows(ctx, owner)
-	assert.Error(t, err)
-}
-
 func TestGitHubClient_TriggerWorkflow(t *testing.T) {
 	ctx := context.Background()
 	client, cleanUp := createServerAndClient(t, vcsutils.GitHub, false, nil,
@@ -2190,4 +2251,364 @@ func TestGitHubClient_CommitAndPushFiles_SingleFileUpdate(t *testing.T) {
 		[]FileToCommit{{Path: path, Content: "name: jfrog-github-oidc-example\non:\n  workflow_dispatch:\n"}})
 	assert.NoError(t, err)
 	assert.Equal(t, existingSHA, putSHA)
+}
+
+func (rec *allowWorkflowsRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	assert.Equal(rec.t, "Bearer "+token, r.Header.Get("Authorization"))
+	raw, _ := io.ReadAll(r.Body)
+	key := r.Method + " " + r.URL.Path
+	entry := key
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var decoded map[string]any
+		require.NoError(rec.t, json.Unmarshal(raw, &decoded))
+		normalized, err := json.Marshal(decoded)
+		require.NoError(rec.t, err)
+		entry += " " + string(normalized)
+	}
+
+	rec.mu.Lock()
+	rec.calls = append(rec.calls, entry)
+	var reply allowWorkflowsReply
+	if queue := rec.replies[key]; len(queue) > 0 {
+		reply = queue[0]
+		rec.replies[key] = queue[1:]
+	}
+	cancel := rec.cancel
+	rec.mu.Unlock()
+
+	if reply.cancel {
+		cancel()
+	}
+	if reply.hold {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(allowWorkflowsHoldSafetyLimit):
+		}
+		return
+	}
+	for k, v := range reply.headers {
+		w.Header().Set(k, v)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	status, body := reply.status, reply.body
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if body == "" {
+		body = "{}"
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
+func allowWorkflowsRepeat[T any](n int, v T) []T {
+	out := make([]T, n)
+	for i := range out {
+		out[i] = v
+	}
+	return out
+}
+
+func allowWorkflowsPermissionsReply(repos, actions string) allowWorkflowsReply {
+	body := `{"enabled_repositories":"` + repos + `"`
+	if actions != "" {
+		body += `,"allowed_actions":"` + actions + `"`
+	}
+	return allowWorkflowsReply{body: body + "}"}
+}
+
+func runAllowWorkflowsCase(t *testing.T, tc allowWorkflowsCase) ([]string, error) {
+	t.Helper()
+	oldInterval, oldAttempt, oldRollback := allowWorkflowsRetryIntervalMilliSecs, allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout
+	t.Cleanup(func() {
+		allowWorkflowsRetryIntervalMilliSecs, allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout = oldInterval, oldAttempt, oldRollback
+	})
+	allowWorkflowsRetryIntervalMilliSecs = 1
+	allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout = allowWorkflowsDefaultAttemptLimit, allowWorkflowsDefaultRollbackLimit
+	if tc.attemptTimeout > 0 {
+		allowWorkflowsAttemptTimeout = tc.attemptTimeout
+	}
+	if tc.rollbackTimeout > 0 {
+		allowWorkflowsRollbackTimeout = tc.rollbackTimeout
+	}
+
+	rec := &allowWorkflowsRecorder{t: t, replies: tc.replies}
+	server := httptest.NewServer(rec)
+	defer server.Close()
+	client, err := NewGitHubClient(VcsInfo{APIEndpoint: server.URL, Token: token, DisableRateLimitRetries: true}, vcsutils.EmptyLogger{})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if tc.deadline > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), tc.deadline)
+	}
+	defer cancel()
+	rec.cancel = cancel
+
+	owner, repoID := "jfrog", allowWorkflowsRepoID
+	if tc.owner != "" {
+		owner, repoID = tc.owner, tc.repoID
+	}
+	err = client.AllowWorkflows(ctx, owner, repoID)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return rec.calls, err
+}
+
+func assertAllowWorkflowsCase(t *testing.T, tc allowWorkflowsCase) {
+	t.Helper()
+	calls, err := runAllowWorkflowsCase(t, tc)
+	assert.Equal(t, tc.want, calls)
+	if len(tc.msgs) == 0 && tc.wantStatus == 0 && tc.wantIs == nil && !tc.wantRate {
+		assert.NoError(t, err)
+		return
+	}
+	require.Error(t, err)
+	msg := err.Error()
+	pos := 0
+	for _, m := range tc.msgs {
+		i := strings.Index(msg[pos:], m)
+		require.GreaterOrEqual(t, i, 0, "%q missing or out of order in %q", m, msg)
+		pos += i + len(m)
+	}
+	if i := strings.Index(msg, "failed step:"); i >= 0 {
+		assert.Positive(t, i, "original error must come first: %q", msg)
+	}
+	if tc.wantStatus != 0 {
+		var errResp *github.ErrorResponse
+		require.ErrorAs(t, err, &errResp)
+		assert.Equal(t, tc.wantStatus, errResp.Response.StatusCode)
+	}
+	if tc.wantIs != nil {
+		assert.ErrorIs(t, err, tc.wantIs)
+	}
+	if tc.wantRate {
+		var rateErr *github.RateLimitError
+		assert.ErrorAs(t, err, &rateErr)
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_Flow(t *testing.T) {
+	tests := []allowWorkflowsCase{
+		{name: "reposMode=all, actionsMode=all -> no-op", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("all", "all")}},
+			want: []string{allowWorkflowsGetPerms}},
+		{name: "reposMode=all, actionsMode=local_only -> switches actions mode to selected and writes a fresh list", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("all", "local_only")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsCallAllSel, allowWorkflowsCallFresh}},
+		{name: "reposMode=selected, actionsMode=selected -> merges the patterns and adds the repo", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "selected")}, allowWorkflowsGetSelected: {allowWorkflowsStored}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo}},
+		{name: "reposMode=selected, actionsMode=local_only -> switches actionsMode to selected, writes a fresh list and adds the repo", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "local_only")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsCallSelSel, allowWorkflowsCallFresh, allowWorkflowsAddRepo}},
+		{name: "reposMode=none, actionsMode=all -> switches repos mode to selected alone, re-reads permissions and adds the repo", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "all")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsAddRepo}},
+		{name: "reposMode=none, actionsMode=selected -> switches repos mode to selected alone, re-reads, merges the patterns and adds the repo", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "selected")}, allowWorkflowsGetSelected: {allowWorkflowsStored}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo}},
+		{name: "reposMode=none, actionsMode=local_only -> switches repos mode to selected alone, re-reads, switches actions mode, writes a fresh list and adds the repo", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "local_only")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsCallSelSel, allowWorkflowsCallFresh, allowWorkflowsAddRepo}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_ActionsPatternsMerge(t *testing.T) {
+	selected := allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "selected")}}
+	withStored := func(body string) allowWorkflowsReplies {
+		return allowWorkflowsReplies{allowWorkflowsGetPerms: selected[allowWorkflowsGetPerms], allowWorkflowsGetSelected: {{body: body}}}
+	}
+	tests := []allowWorkflowsCase{
+		{name: "reposMode=selected, actionsMode=selected, stored list has neither pattern -> appends both after the existing ones", replies: withStored(allowWorkflowsStoredBody),
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list has only actions/checkout@v* -> appends only jfrog/frogbot@v*", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["actions/checkout@v*"]}`),
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallEmptyMerged, allowWorkflowsAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list has both patterns -> skips the patterns write", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["jfrog/frogbot@v*","actions/checkout@v*"]}`),
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list is empty -> writes both patterns", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}`),
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallEmptyMerged, allowWorkflowsAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list is missing -> writes both patterns", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false}`),
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallEmptyMerged, allowWorkflowsAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored github_owned=false and verified=true -> writes both patterns and echoes both flags", replies: withStored(`{"github_owned_allowed":false,"verified_allowed":true,"patterns_allowed":[]}`),
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsPutSelected + ` {"github_owned_allowed":false,"patterns_allowed":["actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":true}`, allowWorkflowsAddRepo}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_RejectsInvalidInput(t *testing.T) {
+	tests := []allowWorkflowsCase{
+		{name: "owner is blank -> rejected before any call", owner: " ", repoID: allowWorkflowsRepoID, msgs: []string{"required parameter 'owner' is missing"}},
+		{name: "repoID is 0 -> rejected before any call", owner: owner, repoID: 0, msgs: []string{"'repoID' must be positive"}},
+		{name: "repoID is negative -> rejected before any call", owner: owner, repoID: -1, msgs: []string{"'repoID' must be positive"}},
+		{name: "Invalid repoMode -> fails with no writes", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("bogus", "all")}}, want: []string{allowWorkflowsGetPerms},
+			msgs: []string{`unexpected enabled_repositories value "bogus"`, "failed step: get permissions", "rolled back: nothing"}},
+		{name: "Invalid actions mode -> fails with no writes", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "bogus")}}, want: []string{allowWorkflowsGetPerms},
+			msgs: []string{`unexpected allowed_actions value "bogus"`, "failed step: get permissions", "rolled back: nothing"}},
+		{name: "Missing actionsMode -> fails with no writes", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "")}}, want: []string{allowWorkflowsGetPerms},
+			msgs: []string{`unexpected allowed_actions value ""`, "failed step: get permissions", "rolled back: nothing"}},
+		{name: "reposMode=none, actionsMode missing after the repos switch -> fails and restores repos mode none only", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsCallNone},
+			msgs: []string{`unexpected allowed_actions value ""`, "failed step: get permissions", "rolled back: repos mode"}},
+		{name: "reposMode=none, actionsMode is invalid after the repos switch -> fails and restores repos mode none only", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "bogus")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsCallNone},
+			msgs: []string{`unexpected allowed_actions value "bogus"`, "failed step: get permissions", "rolled back: repos mode"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_Rollback(t *testing.T) {
+	selected := allowWorkflowsPermissionsReply("selected", "selected")
+	tests := []allowWorkflowsCase{
+		{name: "reposMode=selected, actionsMode=selected, patterns write fails with 5xx -> restores the original patterns", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsPutSelected: allowWorkflowsRepeat(3, allowWorkflowsErr5)},
+			want:       append([]string{allowWorkflowsGetPerms, allowWorkflowsGetSelected}, append(allowWorkflowsRepeat(3, allowWorkflowsCallMerged), allowWorkflowsCallOriginal)...),
+			msgs:       []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused -> restores the original patterns", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo, allowWorkflowsCallOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, stored list is empty, repo add refused -> restores the empty list explicitly", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {{body: `{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}`}}, allowWorkflowsAddRepo: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallEmptyMerged, allowWorkflowsAddRepo, allowWorkflowsCallEmptyOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=all, actionsMode=local_only, patterns write times out -> restores actions mode local_only with repos all", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("all", "local_only")}, allowWorkflowsPutSelected: allowWorkflowsRepeat(3, allowWorkflowsHold)},
+			want:   append([]string{allowWorkflowsGetPerms, allowWorkflowsCallAllSel}, append(allowWorkflowsRepeat(3, allowWorkflowsCallFresh), allowWorkflowsCallAllLocal)...),
+			msgs:   []string{"failed step: update selected actions", "rolled back: actions mode"},
+			wantIs: context.DeadlineExceeded},
+		{name: "reposMode=none, actionsMode=selected, repo add refused -> restores patterns, then repos mode none", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo, allowWorkflowsCallOriginal, allowWorkflowsCallNone},
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns, repos mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=local_only, repo add refused -> restores actions mode, then repos mode none", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "local_only")}, allowWorkflowsAddRepo: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsCallSelSel, allowWorkflowsCallFresh, allowWorkflowsAddRepo, allowWorkflowsCallSelLocal, allowWorkflowsCallNone},
+			msgs:       []string{"failed step: enable repository", "rolled back: actions mode, repos mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=all, repo add refused -> restores repos mode none alone", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "all")}, allowWorkflowsAddRepo: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsAddRepo, allowWorkflowsCallNone},
+			msgs:       []string{"failed step: enable repository", "rolled back: repos mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, repos switch fails with 5xx -> restores repos mode none", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", "")}, allowWorkflowsPutPerms: allowWorkflowsRepeat(3, allowWorkflowsErr5)},
+			want:       append(append([]string{allowWorkflowsGetPerms}, allowWorkflowsRepeat(3, allowWorkflowsCallSwitch)...), allowWorkflowsCallNone),
+			msgs:       []string{"failed step: update permissions", "rolled back: repos mode"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=selected, actionsMode=local_only, actions mode write fails with 5xx -> restores actions mode local_only", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "local_only")}, allowWorkflowsPutPerms: allowWorkflowsRepeat(3, allowWorkflowsErr5)},
+			want:       append(append([]string{allowWorkflowsGetPerms}, allowWorkflowsRepeat(3, allowWorkflowsCallSelSel)...), allowWorkflowsCallSelLocal),
+			msgs:       []string{"failed step: update permissions", "rolled back: actions mode"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=all, actionsMode=local_only, patterns write refused (403) -> restores actions mode local_only with repos all", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("all", "local_only")}, allowWorkflowsPutSelected: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallAllSel, allowWorkflowsCallFresh, allowWorkflowsCallAllLocal},
+			msgs:       []string{"failed step: update selected actions", "rolled back: actions mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, repos switch refused (403) -> nothing is rolled back", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", "")}, allowWorkflowsPutPerms: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch},
+			msgs:       []string{"failed step: update permissions", "rolled back: nothing"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=local_only, actions mode write refused (422) -> nothing is rolled back", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "local_only")}, allowWorkflowsPutPerms: {allowWorkflowsUnprocessable}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallSelSel},
+			msgs:       []string{"failed step: update permissions", "rolled back: nothing"},
+			wantStatus: http.StatusUnprocessableEntity},
+		{name: "reposMode=selected, actionsMode=selected, patterns write refused (403) -> nothing is rolled back", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsPutSelected: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged},
+			msgs:       []string{"failed step: update selected actions", "rolled back: nothing"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=local_only, actions mode write fails with 5xx then is refused (422) -> still restores actions mode local_only", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "local_only")}, allowWorkflowsPutPerms: {allowWorkflowsErr5, allowWorkflowsUnprocessable}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallSelSel, allowWorkflowsCallSelSel, allowWorkflowsCallSelLocal},
+			msgs:       []string{"failed step: update permissions", "rolled back: actions mode"},
+			wantStatus: http.StatusUnprocessableEntity},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_RestoreFailures(t *testing.T) {
+	selected := allowWorkflowsPermissionsReply("selected", "selected")
+	tests := []allowWorkflowsCase{
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore fails with 5xx on all 3 attempts -> error reports the failed restore", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRefused}, allowWorkflowsPutSelected: append([]allowWorkflowsReply{{}}, allowWorkflowsRepeat(3, allowWorkflowsErr5)...)},
+			want:       append([]string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo}, allowWorkflowsRepeat(3, allowWorkflowsCallOriginal)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore patterns failed after 3 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore refused -> not retried, error reports 1 attempt", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRefused}, allowWorkflowsPutSelected: {{}, allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo, allowWorkflowsCallOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore patterns failed after 1 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=selected, repo add refused, patterns restore fails -> repos mode none is still restored", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRefused}, allowWorkflowsPutSelected: append([]allowWorkflowsReply{{}}, allowWorkflowsRepeat(3, allowWorkflowsErr5)...)},
+			want:       append([]string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo}, append(allowWorkflowsRepeat(3, allowWorkflowsCallOriginal), allowWorkflowsCallNone)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: repos mode", "rollback restore patterns failed after 3 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=local_only, repo add refused, both restores fail -> error reports both failed restores", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "local_only")}, allowWorkflowsAddRepo: {allowWorkflowsRefused}, allowWorkflowsPutPerms: append([]allowWorkflowsReply{{}, {}}, append(allowWorkflowsRepeat(3, allowWorkflowsErr5), allowWorkflowsRepeat(3, allowWorkflowsErr5)...)...)},
+			want:       append([]string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsCallSelSel, allowWorkflowsCallFresh, allowWorkflowsAddRepo}, append(allowWorkflowsRepeat(3, allowWorkflowsCallSelLocal), allowWorkflowsRepeat(3, allowWorkflowsCallNone)...)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore actions mode failed after 3 attempts", "rollback restore repos mode failed after 3 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore hits the rollback time limit -> error reports 1 attempt", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRefused}, allowWorkflowsPutSelected: {{}, allowWorkflowsHold}},
+			attemptTimeout: allowWorkflowsHoldSafetyLimit, rollbackTimeout: allowWorkflowsDefaultAttemptLimit,
+			want:       []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo, allowWorkflowsCallOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore patterns failed after 1 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore fails twice then succeeds -> rolled back after 3 attempts", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRefused}, allowWorkflowsPutSelected: {{}, allowWorkflowsErr5, allowWorkflowsErr5, {}}},
+			want:       append([]string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo}, allowWorkflowsRepeat(3, allowWorkflowsCallOriginal)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns"},
+			wantStatus: http.StatusForbidden},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_Retries(t *testing.T) {
+	tests := []allowWorkflowsCase{
+		{name: "reposMode=all, actionsMode=all, first read fails with 5xx -> retried and succeeds", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsErr5, allowWorkflowsPermissionsReply("all", "all")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetPerms}},
+		{name: "reposMode=all, actionsMode=all, first read times out -> retried and succeeds", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsHold, allowWorkflowsPermissionsReply("all", "all")}},
+			want: []string{allowWorkflowsGetPerms, allowWorkflowsGetPerms}},
+		{name: "first read fails with 5xx on all 3 attempts -> fails after 3 attempts, nothing rolled back", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: allowWorkflowsRepeat(3, allowWorkflowsErr5)},
+			want:       allowWorkflowsRepeat(3, allowWorkflowsGetPerms),
+			msgs:       []string{"failed step: get permissions", "rolled back: nothing"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "first read refused (403) -> not retried", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsRefused}},
+			want:       []string{allowWorkflowsGetPerms},
+			msgs:       []string{"failed step: get permissions", "rolled back: nothing"},
+			wantStatus: http.StatusForbidden},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_PreservesGitHubErrorTypes(t *testing.T) {
+	tests := []allowWorkflowsCase{
+		{name: "first read returns 404 -> error is a go-github ErrorResponse with status 404", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {{status: http.StatusNotFound, body: allowWorkflowsRefusedBody}}},
+			want: []string{allowWorkflowsGetPerms}, wantStatus: http.StatusNotFound},
+		{name: "first read hits a rate limit -> error is a go-github RateLimitError and is not retried", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsRateLimit}},
+			want: []string{allowWorkflowsGetPerms}, wantRate: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowWorkflows_Context(t *testing.T) {
+	tests := []allowWorkflowsCase{
+		{name: "reposMode=selected, actionsMode=local_only, context cancelled during the actions mode write -> restores actions mode on a fresh context", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "local_only")}, allowWorkflowsPutPerms: {{cancel: true}}},
+			want:   []string{allowWorkflowsGetPerms, allowWorkflowsCallSelSel, allowWorkflowsCallSelLocal},
+			msgs:   []string{"failed step: update permissions", "rolled back: actions mode"},
+			wantIs: context.Canceled},
+		{name: "reposMode=selected, actionsMode=selected, context cancelled during the patterns write -> restores patterns on a fresh context", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "selected")}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsPutSelected: {{cancel: true, hold: true}}},
+			want:   []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsCallOriginal},
+			msgs:   []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantIs: context.Canceled},
+		{name: "reposMode=none, actionsMode=local_only, context cancelled during the actions mode write -> restores actions mode, then repos mode none", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", ""), allowWorkflowsPermissionsReply("selected", "local_only")}, allowWorkflowsPutPerms: {{}, {cancel: true}}},
+			want:   []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch, allowWorkflowsGetPerms, allowWorkflowsCallSelSel, allowWorkflowsCallSelLocal, allowWorkflowsCallNone},
+			msgs:   []string{"failed step: update permissions", "rolled back: actions mode, repos mode"},
+			wantIs: context.Canceled},
+		{name: "reposMode=selected, actionsMode=selected, context deadline exceeded during the patterns write -> still restores the patterns", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "selected")}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsPutSelected: {allowWorkflowsHold}},
+			deadline: allowWorkflowsDefaultAttemptLimit, attemptTimeout: allowWorkflowsHoldSafetyLimit,
+			want:   []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsCallOriginal},
+			msgs:   []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantIs: context.DeadlineExceeded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
 }

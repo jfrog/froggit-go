@@ -932,9 +932,11 @@ Notice - Allow Workflows is currently supported on GitHub only.
 ctx := context.Background()
 // Organization 
 owner := "jfrog"
+// GitHub's numeric repository ID
+repoID := int64(123456)
 
-// Allow workflows for the organization
-err = client.AllowWorkflows(ctx, owner)
+// Allow workflows for the repository
+err = client.AllowWorkflows(ctx, owner, repoID)
 ```
 
 #### Add Organization Secret

@@ -397,8 +397,9 @@ type VcsClient interface {
 	// CreateBranch creates a new branch in the specified repository using the provided source branch as a base.
 	CreateBranch(ctx context.Context, owner, repository, sourceBranch, newBranch string) error
 
-	// AllowWorkflows allows the user to enable or disable workflows for an organization
-	AllowWorkflows(ctx context.Context, owner string) error
+	// AllowWorkflows enables GitHub Actions for the repository and allows the two Frogbot actions without weakening the
+	// organization policy; the organization policy is restored if the call fails.
+	AllowWorkflows(ctx context.Context, owner string, repoID int64) error
 
 	// TriggerWorkflow sends a repository_dispatch event to trigger a workflow in the given repository.
 	// eventType is a custom webhook event name. (Required), Workflows can listen to this event type
