@@ -928,7 +928,11 @@ func (client *BitbucketServerClient) CreateBranch(ctx context.Context, owner, re
 	return errBitbucketCreateBranchNotSupported
 }
 
-func (client *BitbucketServerClient) AllowWorkflows(ctx context.Context, owner string) error {
+func (client *BitbucketServerClient) AllowWorkflows(ctx context.Context, owner string, repoID int64) error {
+	return errBitbucketAllowWorkflowsNotSupported
+}
+
+func (client *BitbucketServerClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
 	return errBitbucketAllowWorkflowsNotSupported
 }
 

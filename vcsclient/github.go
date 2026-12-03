@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,7 +22,6 @@ import (
 	"github.com/jfrog/gofrog/datastructures"
 	"github.com/mitchellh/mapstructure"
 	"golang.org/x/crypto/nacl/box"
-	"golang.org/x/exp/slices"
 	"golang.org/x/oauth2"
 
 	"github.com/jfrog/froggit-go/vcsutils"
@@ -35,9 +35,64 @@ const (
 	// The maximum number of reviewers that can be added to a GitHub environment
 	ghMaxEnvReviewers = 6
 	regularFileCode   = "100644"
+
+	frogbotCheckoutActionPattern = "actions/checkout@v*"
+	frogbotActionPattern         = "jfrog/frogbot@v*"
+
+	actionsModeAll       = "all"
+	actionsModeSelected  = "selected"
+	actionsModeNone      = "none"
+	actionsModeLocalOnly = "local_only"
+
+	allowWorkflowsStepGetPermissions    = "get permissions"
+	allowWorkflowsStepUpdatePermissions = "update permissions"
+	allowWorkflowsStepGetSelected       = "get selected actions"
+	allowWorkflowsStepUpdateSelected    = "update selected actions"
+	allowWorkflowsStepEnableRepository  = "enable repository"
+
+	allowWorkflowsRestorePatterns    = "patterns"
+	allowWorkflowsRestoreActionsMode = "actions mode"
+	allowWorkflowsRestoreReposMode   = "repos mode"
+
+	allowWorkflowsMaxAttempts = 3
+
+	// Used by the patterns restore instead of go-github's EditActionsAllowed, whose ActionsAllowed type drops an empty patterns_allowed.
+	selectedActionsPathFormat = "orgs/%v/actions/permissions/selected-actions"
 )
 
+// allowWorkflowsRun holds the state of one AllowWorkflows call; nothing is kept on the client.
+type allowWorkflowsRun struct {
+	owner  string
+	repoID int64
+	// originalReposMode (as read from GitHub) can be: all, selected or none
+	originalReposMode string
+	// originalActionsMode (as read from GitHub) can be: all, local_only or selected
+	originalActionsMode     string
+	originalSelectedActions *github.ActionsAllowed
+	reposModeSwitched       bool
+	actionsModeSwitched     bool
+	actionsPatternsWritten  bool
+}
+
+type allowWorkflowsRestore struct {
+	name string
+	call func(ctx context.Context) (*github.Response, error)
+}
+
+type selectedActionsRestoreBody struct {
+	GithubOwnedAllowed *bool    `json:"github_owned_allowed,omitempty"`
+	VerifiedAllowed    *bool    `json:"verified_allowed,omitempty"`
+	PatternsAllowed    []string `json:"patterns_allowed"`
+}
+
 var rateLimitRetryStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests}
+
+// Overridden only by tests.
+var (
+	allowWorkflowsRetryIntervalMilliSecs = 500
+	allowWorkflowsAttemptTimeout         = 3 * time.Second
+	allowWorkflowsRollbackTimeout        = 10 * time.Second
+)
 
 type GitHubRateLimitExecutionHandler func() (*github.Response, error)
 
@@ -1284,7 +1339,11 @@ func (client *GitHubClient) CreateOrgVariable(ctx context.Context, owner, variab
 	return err
 }
 
-func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string) error {
+// AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the whole organization to "all",
+// overwriting the organization's policy.
+//
+// Deprecated: use AllowWorkflows, which never widens the organization policy.
+func (client *GitHubClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
 	err := validateParametersNotBlank(map[string]string{"owner": owner})
 	if err != nil {
 		return err
@@ -1300,6 +1359,317 @@ func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string) er
 		return nil, err
 	})
 	return err
+}
+
+func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string, repoID int64) error {
+	if err := validateParametersNotBlank(map[string]string{"owner": owner}); err != nil {
+		return err
+	}
+	if repoID <= 0 {
+		return fmt.Errorf("validation failed: required parameter 'repoID' must be positive")
+	}
+	run := &allowWorkflowsRun{owner: owner, repoID: repoID}
+	failedStep, err := client.applyAllowWorkflows(ctx, run)
+	if err == nil {
+		return nil
+	}
+
+	var rolledBackNames []string
+	var restoreErrs []error
+	if run.reposModeSwitched || run.actionsModeSwitched || run.actionsPatternsWritten {
+		rolledBackNames, restoreErrs = client.rollbackAllowWorkflows(run)
+	}
+	rolledBack := "nothing"
+	switch {
+	case len(rolledBackNames) > 0:
+		rolledBack = strings.Join(rolledBackNames, ", ")
+	case len(restoreErrs) > 0:
+		rolledBack = "none succeeded (org may be changed)"
+	}
+	errs := append([]error{fmt.Errorf("%w; failed step: %s; rolled back: %s", err, failedStep, rolledBack)}, restoreErrs...)
+	return errors.Join(errs...)
+}
+
+// applyAllowWorkflows runs the flow and returns the name of the step that failed along with its error.
+func (client *GitHubClient) applyAllowWorkflows(ctx context.Context, run *allowWorkflowsRun) (string, error) {
+	permissions, err := client.readOrgPermissions(ctx, run)
+	if err != nil {
+		return allowWorkflowsStepGetPermissions, err
+	}
+	run.originalReposMode, run.originalActionsMode = permissions.GetEnabledRepositories(), permissions.GetAllowedActions()
+	if err = validateOrgPermissionsModes(run.originalReposMode, run.originalActionsMode); err != nil {
+		return allowWorkflowsStepGetPermissions, err
+	}
+	if run.originalReposMode == actionsModeAll && run.originalActionsMode == actionsModeAll {
+		return "", nil
+	}
+
+	currentReposMode := run.originalReposMode
+	if run.originalReposMode == actionsModeNone {
+		// GitHub omits allowed_actions while repos are none, so the actions rules below use the re-read.
+		currentReposMode = actionsModeSelected
+		applied, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+			// Here we change the enabled_repositories mode only
+			_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{EnabledRepositories: github.Ptr(actionsModeSelected)})
+			return resp, err
+		})
+		run.reposModeSwitched = applied
+		if err != nil {
+			return allowWorkflowsStepUpdatePermissions, err
+		}
+		permissions, err = client.readOrgPermissions(ctx, run)
+		if err != nil {
+			return allowWorkflowsStepGetPermissions, err
+		}
+		run.originalActionsMode = permissions.GetAllowedActions()
+		if err = validateOrgPermissionsModes(currentReposMode, run.originalActionsMode); err != nil {
+			return allowWorkflowsStepGetPermissions, err
+		}
+	}
+	if step, err := client.applyActionsPolicy(ctx, run, currentReposMode); err != nil {
+		return step, err
+	}
+
+	if currentReposMode == actionsModeSelected {
+		// Note: The repo addition is never rolled back even upon failure, as it might or might not apply.
+		// Worst case scenario - the repo is added to the list and installation failed, and upon re-install we get a no-op here.
+		_, err = client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+			return client.ghClient.Actions.AddEnabledReposInOrg(ctx, run.owner, run.repoID)
+		})
+		if err != nil {
+			return allowWorkflowsStepEnableRepository, err
+		}
+	}
+
+	return "", nil
+}
+
+func (client *GitHubClient) applyActionsPolicy(ctx context.Context, run *allowWorkflowsRun, currentReposMode string) (string, error) {
+	switch run.originalActionsMode {
+	case actionsModeAll:
+		return "", nil
+	case actionsModeSelected:
+		return client.mergeFrogbotPatternsAndUpdateActions(ctx, run)
+	}
+
+	applied, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{
+			EnabledRepositories: github.Ptr(currentReposMode),
+			AllowedActions:      github.Ptr(actionsModeSelected),
+		})
+		return resp, err
+	})
+	run.actionsModeSwitched = applied
+	if err != nil {
+		return allowWorkflowsStepUpdatePermissions, err
+	}
+
+	// The switch to selected resets the list to GitHub-owned on, so off is sent explicitly.
+	fresh := github.ActionsAllowed{
+		GithubOwnedAllowed: github.Ptr(false),
+		VerifiedAllowed:    github.Ptr(false),
+		PatternsAllowed:    []string{frogbotCheckoutActionPattern, frogbotActionPattern},
+	}
+	return client.writeSelectedActions(ctx, run, fresh)
+}
+
+func (client *GitHubClient) mergeFrogbotPatternsAndUpdateActions(ctx context.Context, run *allowWorkflowsRun) (string, error) {
+	var stored *github.ActionsAllowed
+	_, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		var resp *github.Response
+		var err error
+		stored, resp, err = client.ghClient.Actions.GetActionsAllowed(ctx, run.owner)
+		return resp, err
+	})
+	if err != nil {
+		return allowWorkflowsStepGetSelected, err
+	}
+	run.originalSelectedActions = stored
+
+	merged := slices.Clone(stored.PatternsAllowed)
+	var actionsPatternsAdded []string
+	for _, pattern := range []string{frogbotCheckoutActionPattern, frogbotActionPattern} {
+		if !slices.Contains(merged, pattern) {
+			merged = append(merged, pattern)
+			actionsPatternsAdded = append(actionsPatternsAdded, pattern)
+		}
+	}
+	if len(actionsPatternsAdded) == 0 {
+		return "", nil
+	}
+	return client.writeSelectedActions(ctx, run, github.ActionsAllowed{
+		GithubOwnedAllowed: stored.GithubOwnedAllowed,
+		VerifiedAllowed:    stored.VerifiedAllowed,
+		PatternsAllowed:    merged,
+	})
+}
+
+func (client *GitHubClient) writeSelectedActions(ctx context.Context, run *allowWorkflowsRun, body github.ActionsAllowed) (string, error) {
+	applied, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		_, resp, err := client.ghClient.Actions.EditActionsAllowed(ctx, run.owner, body)
+		return resp, err
+	})
+	run.actionsPatternsWritten = applied
+	if err != nil {
+		return allowWorkflowsStepUpdateSelected, err
+	}
+	return "", nil
+}
+
+func (client *GitHubClient) readOrgPermissions(ctx context.Context, run *allowWorkflowsRun) (*github.ActionsPermissions, error) {
+	var perms *github.ActionsPermissions
+	_, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		var resp *github.Response
+		var err error
+		perms, resp, err = client.ghClient.Actions.GetActionsPermissions(ctx, run.owner)
+		return resp, err
+	})
+	return perms, err
+}
+
+func validateOrgPermissionsModes(reposMode, actionsMode string) error {
+	if reposMode != actionsModeNone && reposMode != actionsModeAll && reposMode != actionsModeSelected {
+		return fmt.Errorf("unexpected enabled_repositories value %q", reposMode)
+	}
+	if reposMode == actionsModeNone {
+		// GitHub omits allowed_actions when enabled_repositories is 'none', so it cannot be verified.
+		// It is verified later when enabled_repositories is changed to 'selected'.
+		return nil
+	}
+	if actionsMode != actionsModeAll && actionsMode != actionsModeSelected && actionsMode != actionsModeLocalOnly {
+		return fmt.Errorf("unexpected allowed_actions value %q", actionsMode)
+	}
+	return nil
+}
+
+// runAllowWorkflowsSubCall runs one GitHub call with up to allowWorkflowsMaxAttempts attempts, each bounded by
+// allowWorkflowsAttemptTimeout. It retries timeouts, transport errors and 5xx, never a refusal or a dead parent context.
+// possiblyApplied is sticky: any attempt with an unknown outcome keeps it set, so a later refusal does not clear it.
+func (client *GitHubClient) runAllowWorkflowsSubCall(ctx context.Context, call func(ctx context.Context) (*github.Response, error)) (possiblyApplied bool, err error) {
+	// The executor's own retry logging is silenced. AllowWorkflows writes no log lines: central-integration builds the client
+	// with vcsutils.EmptyLogger, so they would never be emitted. Failure details reach central-integration by the collected returned error.
+	executor := vcsutils.RetryExecutor{
+		MaxRetries:               allowWorkflowsMaxAttempts - 1,
+		RetriesIntervalMilliSecs: allowWorkflowsRetryIntervalMilliSecs,
+		Logger:                   vcsutils.EmptyLogger{},
+	}
+	executor.ExecutionHandler = func() (bool, error) {
+		attemptCtx, cancel := context.WithTimeout(ctx, allowWorkflowsAttemptTimeout)
+		defer cancel()
+		callErr := client.runWithRateLimitRetries(func() (*github.Response, error) { return call(attemptCtx) })
+		if callErr == nil {
+			possiblyApplied = true
+			return false, nil
+		}
+		// A per-attempt timeout also matches context.DeadlineExceeded, so only the parent's ctx.Err() tells a dead context apart.
+		if ctx.Err() != nil {
+			possiblyApplied = true
+			return false, callErr
+		}
+		if isGitHubRefusal(callErr) {
+			return false, callErr
+		}
+		possiblyApplied = true
+		return true, callErr
+	}
+	err = executor.Execute()
+	return possiblyApplied, err
+}
+
+func isGitHubRefusal(err error) bool {
+	var rateLimitErr *github.RateLimitError
+	var abuseErr *github.AbuseRateLimitError
+	if errors.As(err, &rateLimitErr) || errors.As(err, &abuseErr) {
+		return true
+	}
+	var errResp *github.ErrorResponse
+	return errors.As(err, &errResp) && errResp.Response != nil && errResp.Response.StatusCode < http.StatusInternalServerError
+}
+
+// rollbackAllowWorkflows undoes this call's own writes on a fresh context, so the install's cancellation can't stop it.
+// It returns the restores that succeeded and one error per restore that failed after its attempts.
+func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succeeded []string, restoreErrs []error) {
+	ctx, cancel := context.WithTimeout(context.Background(), allowWorkflowsRollbackTimeout)
+	defer cancel()
+
+	// GitHub returns 409 for enabled_repositories=none together with allowed_actions, but keeps allowed_actions value while repos are 'none'.
+	// So the action's list restored first (accepted only while allowed_actions are 'selected'), then allowed_actions, then enabled_repositories alone and last.
+
+	// Restoring actions list
+	var restores []allowWorkflowsRestore
+	if run.originalActionsMode == actionsModeSelected && run.actionsPatternsWritten && run.originalSelectedActions != nil {
+		restores = append(restores, client.patternsRestore(run))
+	}
+
+	// Restoring Actions mode (allowed_actions)
+	if run.actionsModeSwitched {
+		reposMode := run.originalReposMode
+		if reposMode == actionsModeNone {
+			// enabled_repositories must be 'selected' in order to change actions mode, of GitHub rejects the call.
+			reposMode = actionsModeSelected
+		}
+		restores = append(restores, allowWorkflowsRestore{
+			name: allowWorkflowsRestoreActionsMode,
+			call: func(ctx context.Context) (*github.Response, error) {
+				_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{
+					EnabledRepositories: github.Ptr(reposMode),
+					AllowedActions:      github.Ptr(run.originalActionsMode),
+				})
+				return resp, err
+			},
+		})
+	}
+
+	// Restoring Repos mode (enabled_repositories)
+	if run.reposModeSwitched {
+		restores = append(restores, allowWorkflowsRestore{
+			name: allowWorkflowsRestoreReposMode,
+			call: func(ctx context.Context) (*github.Response, error) {
+				_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{EnabledRepositories: github.Ptr(run.originalReposMode)})
+				return resp, err
+			},
+		})
+	}
+
+	if len(restores) == 0 {
+		return nil, nil
+	}
+
+	for _, restore := range restores {
+		attempts := 0
+		_, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+			attempts++
+			return restore.call(ctx)
+		})
+		if err != nil {
+			restoreErrs = append(restoreErrs, fmt.Errorf("rollback restore %s failed after %d attempts: %w", restore.name, attempts, err))
+			continue
+		}
+		succeeded = append(succeeded, restore.name)
+	}
+
+	return succeeded, restoreErrs
+}
+
+func (client *GitHubClient) patternsRestore(run *allowWorkflowsRun) allowWorkflowsRestore {
+	stored := run.originalSelectedActions
+	// go-github drops an empty patterns_allowed, and GitHub would then keep our patterns, so the list is sent explicitly.
+	patterns := stored.PatternsAllowed
+	if patterns == nil {
+		patterns = []string{}
+	}
+
+	body := selectedActionsRestoreBody{GithubOwnedAllowed: stored.GithubOwnedAllowed, VerifiedAllowed: stored.VerifiedAllowed, PatternsAllowed: patterns}
+	return allowWorkflowsRestore{
+		name: allowWorkflowsRestorePatterns,
+		call: func(ctx context.Context) (*github.Response, error) {
+			req, err := client.ghClient.NewRequest(http.MethodPut, fmt.Sprintf(selectedActionsPathFormat, run.owner), body)
+			if err != nil {
+				return nil, err
+			}
+			return client.ghClient.Do(ctx, req, nil)
+		},
+	}
 }
 
 func (client *GitHubClient) TriggerWorkflow(ctx context.Context, owner, repo, eventType string, payload map[string]interface{}) error {

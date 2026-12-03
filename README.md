@@ -932,10 +932,14 @@ Notice - Allow Workflows is currently supported on GitHub only.
 ctx := context.Background()
 // Organization 
 owner := "jfrog"
+// GitHub's numeric repository ID
+repoID := int64(123456)
 
-// Allow workflows for the organization
-err = client.AllowWorkflows(ctx, owner)
+// Allow workflows for the repository
+err = client.AllowWorkflows(ctx, owner, repoID)
 ```
+
+`AllowWorkflowsDeprecated(ctx, owner)` is the previous behavior, kept for callers that cannot provide a repository ID. It sets both the allowed actions and the enabled repositories of the whole organization to `all`, overwriting the organization's policy.
 
 #### Add Organization Secret
 
