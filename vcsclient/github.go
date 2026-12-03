@@ -1339,6 +1339,28 @@ func (client *GitHubClient) CreateOrgVariable(ctx context.Context, owner, variab
 	return err
 }
 
+// AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the whole organization to "all",
+// overwriting the organization's policy.
+//
+// Deprecated: use AllowWorkflows, which never widens the organization policy.
+func (client *GitHubClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
+	err := validateParametersNotBlank(map[string]string{"owner": owner})
+	if err != nil {
+		return err
+	}
+
+	requestBody := &github.ActionsPermissions{
+		AllowedActions:      github.Ptr("all"),
+		EnabledRepositories: github.Ptr("all"),
+	}
+
+	err = client.runWithRateLimitRetries(func() (*github.Response, error) {
+		_, _, err = client.ghClient.Actions.EditActionsPermissions(ctx, owner, *requestBody)
+		return nil, err
+	})
+	return err
+}
+
 func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string, repoID int64) error {
 	if err := validateParametersNotBlank(map[string]string{"owner": owner}); err != nil {
 		return err

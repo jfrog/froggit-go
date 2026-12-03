@@ -955,6 +955,10 @@ func (client *BitbucketCloudClient) AllowWorkflows(ctx context.Context, owner st
 	return errBitbucketAllowWorkflowsNotSupported
 }
 
+func (client *BitbucketCloudClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
+	return errBitbucketAllowWorkflowsNotSupported
+}
+
 func (client *BitbucketCloudClient) TriggerWorkflow(_ context.Context, _, _, _ string, _ map[string]interface{}) error {
 	return errBitbucketTriggerWorkflowNotSupported
 }

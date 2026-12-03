@@ -1286,6 +1286,18 @@ func TestGitHubClient_CreateBranch(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestGitHubClient_AllowWorkflowsDeprecated(t *testing.T) {
+	ctx := context.Background()
+	client, cleanUp := createServerAndClient(t, vcsutils.GitHub, false, nil, fmt.Sprintf("/orgs/%v/actions/permissions", owner), createGitHubHandler)
+	defer cleanUp()
+	err := client.AllowWorkflowsDeprecated(ctx, owner)
+	assert.NoError(t, err)
+	assert.Error(t, client.AllowWorkflowsDeprecated(ctx, ""))
+	client = createBadGitHubClient(t)
+	err = client.AllowWorkflowsDeprecated(ctx, owner)
+	assert.Error(t, err)
+}
+
 func TestGitHubClient_TriggerWorkflow(t *testing.T) {
 	ctx := context.Background()
 	client, cleanUp := createServerAndClient(t, vcsutils.GitHub, false, nil,

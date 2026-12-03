@@ -939,6 +939,8 @@ repoID := int64(123456)
 err = client.AllowWorkflows(ctx, owner, repoID)
 ```
 
+`AllowWorkflowsDeprecated(ctx, owner)` is the previous behavior, kept for callers that cannot provide a repository ID. It sets both the allowed actions and the enabled repositories of the whole organization to `all`, overwriting the organization's policy.
+
 #### Add Organization Secret
 
 Notice - Add Organization Secrets currently supported on GitHub only.

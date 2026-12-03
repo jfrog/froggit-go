@@ -841,6 +841,10 @@ func (client *GitLabClient) AllowWorkflows(ctx context.Context, owner string, re
 	return errGitLabAllowWorkflowsNotSupported
 }
 
+func (client *GitLabClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
+	return errGitLabAllowWorkflowsNotSupported
+}
+
 func (client *GitLabClient) TriggerWorkflow(_ context.Context, _, _, _ string, _ map[string]interface{}) error {
 	return errGitLabTriggerWorkflowNotSupported
 }

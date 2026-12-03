@@ -401,6 +401,12 @@ type VcsClient interface {
 	// organization policy; the organization policy is restored if the call fails.
 	AllowWorkflows(ctx context.Context, owner string, repoID int64) error
 
+	// AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the organization to "all",
+	// overwriting the organization's policy.
+	//
+	// Deprecated: use AllowWorkflows.
+	AllowWorkflowsDeprecated(ctx context.Context, owner string) error
+
 	// TriggerWorkflow sends a repository_dispatch event to trigger a workflow in the given repository.
 	// eventType is a custom webhook event name. (Required), Workflows can listen to this event type
 	// payload is an arbitrary key-value map that will be available as extra information about the webhook
