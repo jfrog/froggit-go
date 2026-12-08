@@ -937,6 +937,13 @@ repoID := int64(123456)
 
 // Allow workflows for the repository
 err = client.AllowWorkflows(ctx, owner, repoID)
+
+// A failure is returned as *vcsclient.AllowWorkflowsError. A non-empty RestoreErrs means
+// the organization may be left changed because a restore failed.
+var allowErr *vcsclient.AllowWorkflowsError
+if errors.As(err, &allowErr) && len(allowErr.RestoreErrs) > 0 {
+	// ...
+}
 ```
 
 `AllowWorkflowsDeprecated(ctx, owner)` is the previous behavior, kept for callers that cannot provide a repository ID. It sets both the allowed actions and the enabled repositories of the whole organization to `all`, overwriting the organization's policy.

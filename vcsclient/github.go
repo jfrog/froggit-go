@@ -74,6 +74,20 @@ type allowWorkflowsRun struct {
 	actionsPatternsWritten  bool
 }
 
+// AllowWorkflowsError is returned by AllowWorkflows when the flow fails after its input was validated.
+// Its text states the reason first (Err), then the failed step, what was rolled back and each restore that failed.
+// Unwrap exposes Err and the failed restores, so errors.Is and errors.As reach the original GitHub errors.
+type AllowWorkflowsError struct {
+	// Err is the error that stopped the flow.
+	Err error
+	// FailedStep is the name of the step that failed.
+	FailedStep string
+	// RolledBack holds the names of the restores that succeeded.
+	RolledBack []string
+	// RestoreErrs holds one error per restore that still failed after its attempts.
+	RestoreErrs []error
+}
+
 type allowWorkflowsRestore struct {
 	name string
 	call func(ctx context.Context) (*github.Response, error)
@@ -1373,20 +1387,27 @@ func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string, re
 		return nil
 	}
 
-	var rolledBackNames []string
-	var restoreErrs []error
+	allowWorkflowsErr := &AllowWorkflowsError{Err: err, FailedStep: failedStep}
 	if run.reposModeSwitched || run.actionsModeSwitched || run.actionsPatternsWritten {
-		rolledBackNames, restoreErrs = client.rollbackAllowWorkflows(run)
+		allowWorkflowsErr.RolledBack, allowWorkflowsErr.RestoreErrs = client.rollbackAllowWorkflows(run)
 	}
+	return allowWorkflowsErr
+}
+
+func (e *AllowWorkflowsError) Error() string {
 	rolledBack := "nothing"
 	switch {
-	case len(rolledBackNames) > 0:
-		rolledBack = strings.Join(rolledBackNames, ", ")
-	case len(restoreErrs) > 0:
+	case len(e.RolledBack) > 0:
+		rolledBack = strings.Join(e.RolledBack, ", ")
+	case len(e.RestoreErrs) > 0:
 		rolledBack = "none succeeded (org may be changed)"
 	}
-	errs := append([]error{fmt.Errorf("%w; failed step: %s; rolled back: %s", err, failedStep, rolledBack)}, restoreErrs...)
-	return errors.Join(errs...)
+	errs := append([]error{fmt.Errorf("%w; failed step: %s; rolled back: %s", e.Err, e.FailedStep, rolledBack)}, e.RestoreErrs...)
+	return errors.Join(errs...).Error()
+}
+
+func (e *AllowWorkflowsError) Unwrap() []error {
+	return append([]error{e.Err}, e.RestoreErrs...)
 }
 
 // applyAllowWorkflows runs the flow and returns the name of the step that failed along with its error.

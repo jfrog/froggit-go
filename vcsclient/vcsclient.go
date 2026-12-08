@@ -399,6 +399,8 @@ type VcsClient interface {
 
 	// AllowWorkflows enables GitHub Actions for the repository and allows the two Frogbot actions without weakening the
 	// organization policy; the organization policy is restored if the call fails.
+	// A failure after the input was validated is returned as *AllowWorkflowsError (use errors.As); a non-empty RestoreErrs
+	// means a restore failed, so the organization may be left changed.
 	AllowWorkflows(ctx context.Context, owner string, repoID int64) error
 
 	// AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the organization to "all",

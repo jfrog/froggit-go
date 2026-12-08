@@ -2377,6 +2377,15 @@ func assertAllowWorkflowsCase(t *testing.T, tc allowWorkflowsCase) {
 	}
 	require.Error(t, err)
 	msg := err.Error()
+	var allowErr *AllowWorkflowsError
+	if strings.Contains(msg, "failed step:") {
+		require.ErrorAs(t, err, &allowErr)
+		assert.NotEmpty(t, allowErr.FailedStep)
+		assert.Contains(t, msg, "failed step: "+allowErr.FailedStep)
+		assert.Equal(t, strings.Contains(msg, "rollback restore"), len(allowErr.RestoreErrs) > 0)
+	} else {
+		assert.False(t, errors.As(err, &allowErr), "input validation errors are not an AllowWorkflowsError: %q", msg)
+	}
 	pos := 0
 	for _, m := range tc.msgs {
 		i := strings.Index(msg[pos:], m)
@@ -2443,6 +2452,37 @@ func TestGitHubClient_AllowWorkflows_ActionsPatternsMerge(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { assertAllowWorkflowsCase(t, tc) })
+	}
+}
+
+func TestAllowWorkflowsError(t *testing.T) {
+	cause := errors.New("github is down")
+	restoreErr := fmt.Errorf("rollback restore patterns failed after 3 attempts: %w", errors.New("restore failed"))
+	tests := []struct {
+		name    string
+		err     *AllowWorkflowsError
+		wantMsg string
+	}{
+		{name: "nothing was written", err: &AllowWorkflowsError{Err: cause, FailedStep: "get permissions"},
+			wantMsg: "github is down; failed step: get permissions; rolled back: nothing"},
+		{name: "every restore succeeded", err: &AllowWorkflowsError{Err: cause, FailedStep: "enable repository", RolledBack: []string{"patterns", "repos mode"}},
+			wantMsg: "github is down; failed step: enable repository; rolled back: patterns, repos mode"},
+		{name: "one restore succeeded and one failed", err: &AllowWorkflowsError{Err: cause, FailedStep: "enable repository", RolledBack: []string{"repos mode"}, RestoreErrs: []error{restoreErr}},
+			wantMsg: "github is down; failed step: enable repository; rolled back: repos mode\n" + restoreErr.Error()},
+		{name: "every restore failed", err: &AllowWorkflowsError{Err: cause, FailedStep: "enable repository", RestoreErrs: []error{restoreErr}},
+			wantMsg: "github is down; failed step: enable repository; rolled back: none succeeded (org may be changed)\n" + restoreErr.Error()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error = tt.err
+			assert.Equal(t, tt.wantMsg, err.Error())
+			assert.ErrorIs(t, err, cause)
+			for _, restore := range tt.err.RestoreErrs {
+				assert.ErrorIs(t, err, restore)
+			}
+			var target *AllowWorkflowsError
+			assert.ErrorAs(t, fmt.Errorf("wrapped: %w", err), &target)
+		})
 	}
 }
 
