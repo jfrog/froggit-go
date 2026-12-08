@@ -402,9 +402,8 @@ type VcsClient interface {
 	AllowWorkflows(ctx context.Context, owner string, repoID int64) error
 
 	// AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the organization to "all",
-	// overwriting the organization's policy.
-	//
-	// Deprecated: use AllowWorkflows.
+	// overwriting the organization's policy. Legacy flow, kept for callers that cannot provide a repository ID and to be
+	// removed later. Use AllowWorkflows.
 	AllowWorkflowsDeprecated(ctx context.Context, owner string) error
 
 	// TriggerWorkflow sends a repository_dispatch event to trigger a workflow in the given repository.

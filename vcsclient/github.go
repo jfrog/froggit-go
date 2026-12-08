@@ -1340,9 +1340,8 @@ func (client *GitHubClient) CreateOrgVariable(ctx context.Context, owner, variab
 }
 
 // AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the whole organization to "all",
-// overwriting the organization's policy.
-//
-// Deprecated: use AllowWorkflows, which never widens the organization policy.
+// overwriting the organization's policy. Legacy flow, kept for callers that cannot provide a repository ID and to be
+// removed later. Use AllowWorkflows, which never widens the organization policy.
 func (client *GitHubClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
 	err := validateParametersNotBlank(map[string]string{"owner": owner})
 	if err != nil {
