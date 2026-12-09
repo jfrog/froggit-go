@@ -56,11 +56,9 @@ const (
 
 	allowWorkflowsMaxAttempts = 3
 
-	// Used by the patterns restore instead of go-github's EditActionsAllowed, whose ActionsAllowed type drops an empty patterns_allowed.
 	selectedActionsPathFormat = "orgs/%v/actions/permissions/selected-actions"
 )
 
-// allowWorkflowsRun holds the state of one AllowWorkflows call; nothing is kept on the client.
 type allowWorkflowsRun struct {
 	owner  string
 	repoID int64
@@ -75,16 +73,10 @@ type allowWorkflowsRun struct {
 }
 
 // AllowWorkflowsError is returned by AllowWorkflows when the flow fails after its input was validated.
-// Its text states the reason first (Err), then the failed step, what was rolled back and each restore that failed.
-// Unwrap exposes Err and the failed restores, so errors.Is and errors.As reach the original GitHub errors.
 type AllowWorkflowsError struct {
-	// Err is the error that stopped the flow.
-	Err error
-	// FailedStep is the name of the step that failed.
-	FailedStep string
-	// RolledBack holds the names of the restores that succeeded.
-	RolledBack []string
-	// RestoreErrs holds one error per restore that still failed after its attempts.
+	Err         error
+	FailedStep  string
+	RolledBack  []string
 	RestoreErrs []error
 }
 
@@ -1410,7 +1402,6 @@ func (e *AllowWorkflowsError) Unwrap() []error {
 	return append([]error{e.Err}, e.RestoreErrs...)
 }
 
-// applyAllowWorkflows runs the flow and returns the name of the step that failed along with its error.
 func (client *GitHubClient) applyAllowWorkflows(ctx context.Context, run *allowWorkflowsRun) (string, error) {
 	permissions, err := client.readOrgPermissions(ctx, run)
 	if err != nil {
@@ -1429,7 +1420,6 @@ func (client *GitHubClient) applyAllowWorkflows(ctx context.Context, run *allowW
 		// GitHub omits allowed_actions while repos are none, so the actions rules below use the re-read.
 		currentReposMode = actionsModeSelected
 		applied, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
-			// Here we change the enabled_repositories mode only
 			_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{EnabledRepositories: github.Ptr(actionsModeSelected)})
 			return resp, err
 		})
@@ -1484,7 +1474,7 @@ func (client *GitHubClient) applyActionsPolicy(ctx context.Context, run *allowWo
 		return allowWorkflowsStepUpdatePermissions, err
 	}
 
-	// The switch to selected resets the list to GitHub-owned on, so off is sent explicitly.
+	// The switch to 'selected' includes GitHub-owned actions be default, so we turn it off explicitly.
 	fresh := github.ActionsAllowed{
 		GithubOwnedAllowed: github.Ptr(false),
 		VerifiedAllowed:    github.Ptr(false),
@@ -1562,12 +1552,9 @@ func validateOrgPermissionsModes(reposMode, actionsMode string) error {
 	return nil
 }
 
-// runAllowWorkflowsSubCall runs one GitHub call with up to allowWorkflowsMaxAttempts attempts, each bounded by
-// allowWorkflowsAttemptTimeout. It retries timeouts, transport errors and 5xx, never a refusal or a dead parent context.
 // possiblyApplied is sticky: any attempt with an unknown outcome keeps it set, so a later refusal does not clear it.
 func (client *GitHubClient) runAllowWorkflowsSubCall(ctx context.Context, call func(ctx context.Context) (*github.Response, error)) (possiblyApplied bool, err error) {
-	// The executor's own retry logging is silenced. AllowWorkflows writes no log lines: central-integration builds the client
-	// with vcsutils.EmptyLogger, so they would never be emitted. Failure details reach central-integration by the collected returned error.
+	// No log lines here: central-integration builds the client with vcsutils.EmptyLogger. Details travel in the returned error only.
 	executor := vcsutils.RetryExecutor{
 		MaxRetries:               allowWorkflowsMaxAttempts - 1,
 		RetriesIntervalMilliSecs: allowWorkflowsRetryIntervalMilliSecs,
@@ -1606,26 +1593,22 @@ func isGitHubRefusal(err error) bool {
 	return errors.As(err, &errResp) && errResp.Response != nil && errResp.Response.StatusCode < http.StatusInternalServerError
 }
 
-// rollbackAllowWorkflows undoes this call's own writes on a fresh context, so the install's cancellation can't stop it.
-// It returns the restores that succeeded and one error per restore that failed after its attempts.
+// rollbackAllowWorkflows runs on a fresh context, so the install's cancellation can't stop it.
 func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succeeded []string, restoreErrs []error) {
 	ctx, cancel := context.WithTimeout(context.Background(), allowWorkflowsRollbackTimeout)
 	defer cancel()
 
 	// GitHub returns 409 for enabled_repositories=none together with allowed_actions, but keeps allowed_actions value while repos are 'none'.
-	// So the action's list restored first (accepted only while allowed_actions are 'selected'), then allowed_actions, then enabled_repositories alone and last.
-
-	// Restoring actions list
+	// So the allow list is restored first (accepted only while allowed_actions is 'selected'), then allowed_actions, then enabled_repositories alone and last.
 	var restores []allowWorkflowsRestore
 	if run.originalActionsMode == actionsModeSelected && run.actionsPatternsWritten && run.originalSelectedActions != nil {
 		restores = append(restores, client.patternsRestore(run))
 	}
 
-	// Restoring Actions mode (allowed_actions)
 	if run.actionsModeSwitched {
 		reposMode := run.originalReposMode
 		if reposMode == actionsModeNone {
-			// enabled_repositories must be 'selected' in order to change actions mode, of GitHub rejects the call.
+			// enabled_repositories must be 'selected' in order to change actions mode, or GitHub rejects the call.
 			reposMode = actionsModeSelected
 		}
 		restores = append(restores, allowWorkflowsRestore{
@@ -1640,7 +1623,6 @@ func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succ
 		})
 	}
 
-	// Restoring Repos mode (enabled_repositories)
 	if run.reposModeSwitched {
 		restores = append(restores, allowWorkflowsRestore{
 			name: allowWorkflowsRestoreReposMode,
