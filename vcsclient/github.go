@@ -1679,6 +1679,7 @@ func (client *GitHubClient) patternsRestore(run *allowWorkflowsRun) allowWorkflo
 		patterns = []string{}
 	}
 
+	// The restore replaces the whole list, so an admin edit made mid-flow is lost. GitHub offers no conditional write to prevent this.
 	body := selectedActionsRestoreBody{GithubOwnedAllowed: stored.GithubOwnedAllowed, VerifiedAllowed: stored.VerifiedAllowed, PatternsAllowed: patterns}
 	return allowWorkflowsRestore{
 		name: allowWorkflowsRestorePatterns,
