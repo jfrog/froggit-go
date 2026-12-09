@@ -99,7 +99,7 @@ var rateLimitRetryStatuses = []int{http.StatusForbidden, http.StatusTooManyReque
 var (
 	allowWorkflowsRetryIntervalMilliSecs = 500
 	allowWorkflowsAttemptTimeout         = 3 * time.Second
-	allowWorkflowsRollbackTimeout        = 10 * time.Second
+	allowWorkflowsRollbackTimeout        = 15 * time.Second
 )
 
 type GitHubRateLimitExecutionHandler func() (*github.Response, error)
