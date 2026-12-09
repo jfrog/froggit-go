@@ -2463,14 +2463,16 @@ func TestAllowWorkflowsError(t *testing.T) {
 		err     *AllowWorkflowsError
 		wantMsg string
 	}{
-		{name: "nothing was written", err: &AllowWorkflowsError{Err: cause, FailedStep: "get permissions"},
+		{name: "nothing was written - no rollback needed", err: &AllowWorkflowsError{Err: cause, FailedStep: "get permissions"},
 			wantMsg: "github is down; failed step: get permissions; rolled back: nothing"},
 		{name: "every restore succeeded", err: &AllowWorkflowsError{Err: cause, FailedStep: "enable repository", RolledBack: []string{"patterns", "repos mode"}},
 			wantMsg: "github is down; failed step: enable repository; rolled back: patterns, repos mode"},
 		{name: "one restore succeeded and one failed", err: &AllowWorkflowsError{Err: cause, FailedStep: "enable repository", RolledBack: []string{"repos mode"}, RestoreErrs: []error{restoreErr}},
-			wantMsg: "github is down; failed step: enable repository; rolled back: repos mode\n" + restoreErr.Error()},
+			wantMsg: "github is down; failed step: enable repository; rolled back: repos mode; " + restoreErr.Error()},
 		{name: "every restore failed", err: &AllowWorkflowsError{Err: cause, FailedStep: "enable repository", RestoreErrs: []error{restoreErr}},
-			wantMsg: "github is down; failed step: enable repository; rolled back: none succeeded (org may be changed)\n" + restoreErr.Error()},
+			wantMsg: "github is down; failed step: enable repository; rolled back: none succeeded (org may be changed); " + restoreErr.Error()},
+		{name: "a newline inside a GitHub message becomes a separator", err: &AllowWorkflowsError{Err: fmt.Errorf("first line\nsecond line: %w", cause), FailedStep: "get permissions"},
+			wantMsg: "first line; second line: github is down; failed step: get permissions; rolled back: nothing"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2556,6 +2558,14 @@ func TestGitHubClient_AllowWorkflows_Rollback(t *testing.T) {
 			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallAllSel, allowWorkflowsCallFresh, allowWorkflowsCallAllLocal},
 			msgs:       []string{"failed step: update selected actions", "rolled back: actions mode"},
 			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add hits a rate limit -> not retried, restores the original patterns, error stays a RateLimitError", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {selected}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsAddRepo: {allowWorkflowsRateLimit}},
+			want:     []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsAddRepo, allowWorkflowsCallOriginal},
+			msgs:     []string{"failed step: enable repository", "rolled back: patterns"},
+			wantRate: true},
+		{name: "reposMode=all, actionsMode=local_only, patterns write hits a rate limit -> not retried, restores actions mode local_only, error stays a RateLimitError", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("all", "local_only")}, allowWorkflowsPutSelected: {allowWorkflowsRateLimit}},
+			want:     []string{allowWorkflowsGetPerms, allowWorkflowsCallAllSel, allowWorkflowsCallFresh, allowWorkflowsCallAllLocal},
+			msgs:     []string{"failed step: update selected actions", "rolled back: actions mode"},
+			wantRate: true},
 		{name: "reposMode=none, repos switch refused (403) -> nothing is rolled back", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("none", "")}, allowWorkflowsPutPerms: {allowWorkflowsRefused}},
 			want:       []string{allowWorkflowsGetPerms, allowWorkflowsCallSwitch},
 			msgs:       []string{"failed step: update permissions", "rolled back: nothing"},

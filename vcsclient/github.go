@@ -1403,7 +1403,7 @@ func (e *AllowWorkflowsError) Error() string {
 		rolledBack = "none succeeded (org may be changed)"
 	}
 	errs := append([]error{fmt.Errorf("%w; failed step: %s; rolled back: %s", e.Err, e.FailedStep, rolledBack)}, e.RestoreErrs...)
-	return errors.Join(errs...).Error()
+	return strings.ReplaceAll(errors.Join(errs...).Error(), "\n", "; ")
 }
 
 func (e *AllowWorkflowsError) Unwrap() []error {
