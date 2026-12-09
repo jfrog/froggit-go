@@ -70,14 +70,16 @@ type allowWorkflowsRun struct {
 	reposModeSwitched       bool
 	actionsModeSwitched     bool
 	actionsPatternsWritten  bool
+	repoAddPossiblyApplied  bool
 }
 
 // AllowWorkflowsError is returned by AllowWorkflows when the flow fails after its input was validated.
 type AllowWorkflowsError struct {
-	Err         error
-	FailedStep  string
-	RolledBack  []string
-	RestoreErrs []error
+	Err              error
+	FailedStep       string
+	RolledBack       []string
+	RestoreErrs      []error
+	RepoMayBeEnabled bool
 }
 
 type allowWorkflowsRestore struct {
@@ -1379,7 +1381,7 @@ func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string, re
 		return nil
 	}
 
-	allowWorkflowsErr := &AllowWorkflowsError{Err: err, FailedStep: failedStep}
+	allowWorkflowsErr := &AllowWorkflowsError{Err: err, FailedStep: failedStep, RepoMayBeEnabled: run.repoAddPossiblyApplied}
 	if run.reposModeSwitched || run.actionsModeSwitched || run.actionsPatternsWritten {
 		allowWorkflowsErr.RolledBack, allowWorkflowsErr.RestoreErrs = client.rollbackAllowWorkflows(run)
 	}
@@ -1394,7 +1396,11 @@ func (e *AllowWorkflowsError) Error() string {
 	case len(e.RestoreErrs) > 0:
 		rolledBack = "none succeeded (org may be changed)"
 	}
-	errs := append([]error{fmt.Errorf("%w; failed step: %s; rolled back: %s", e.Err, e.FailedStep, rolledBack)}, e.RestoreErrs...)
+	repoNote := ""
+	if e.RepoMayBeEnabled {
+		repoNote = "; repository may have been enabled"
+	}
+	errs := append([]error{fmt.Errorf("%w; failed step: %s; rolled back: %s%s", e.Err, e.FailedStep, rolledBack, repoNote)}, e.RestoreErrs...)
 	return strings.ReplaceAll(errors.Join(errs...).Error(), "\n", "; ")
 }
 
@@ -1443,7 +1449,7 @@ func (client *GitHubClient) applyAllowWorkflows(ctx context.Context, run *allowW
 	if currentReposMode == actionsModeSelected {
 		// Note: The repo addition is never rolled back even upon failure, as it might or might not apply.
 		// Worst case scenario - the repo is added to the list and installation failed, and upon re-install we get a no-op here.
-		_, err = client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		run.repoAddPossiblyApplied, err = client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 			return client.ghClient.Actions.AddEnabledReposInOrg(ctx, run.owner, run.repoID)
 		})
 		if err != nil {
