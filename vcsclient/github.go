@@ -100,6 +100,7 @@ var (
 	allowWorkflowsRetryIntervalMilliSecs = 500
 	allowWorkflowsAttemptTimeout         = 3 * time.Second
 	allowWorkflowsRollbackTimeout        = 15 * time.Second
+	allowWorkflowsFlowTimeout            = 20 * time.Second
 )
 
 type GitHubRateLimitExecutionHandler func() (*github.Response, error)
@@ -1376,7 +1377,10 @@ func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string, re
 		return fmt.Errorf("validation failed: required parameter 'repoID' must be positive")
 	}
 	run := &allowWorkflowsRun{owner: owner, repoID: repoID}
-	failedStep, err := client.applyAllowWorkflows(ctx, run)
+	// The flow and the rollback are each bounded, so a caller that waits longer than their sum always gets the final answer.
+	flowCtx, cancelFlow := context.WithTimeout(ctx, allowWorkflowsFlowTimeout)
+	defer cancelFlow()
+	failedStep, err := client.applyAllowWorkflows(flowCtx, run)
 	if err == nil {
 		return nil
 	}

@@ -95,6 +95,7 @@ type allowWorkflowsCase struct {
 	attemptTimeout  time.Duration
 	rollbackTimeout time.Duration
 	deadline        time.Duration
+	flowTimeout     time.Duration
 }
 
 type allowWorkflowsRecorder struct {
@@ -2338,10 +2339,13 @@ func allowWorkflowsPermissionsReply(repos, actions string) allowWorkflowsReply {
 
 func runAllowWorkflowsCase(t *testing.T, tc allowWorkflowsCase) ([]string, error) {
 	t.Helper()
-	oldInterval, oldAttempt, oldRollback := allowWorkflowsRetryIntervalMilliSecs, allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout
+	oldInterval, oldAttempt, oldRollback, oldFlow := allowWorkflowsRetryIntervalMilliSecs, allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout, allowWorkflowsFlowTimeout
 	t.Cleanup(func() {
-		allowWorkflowsRetryIntervalMilliSecs, allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout = oldInterval, oldAttempt, oldRollback
+		allowWorkflowsRetryIntervalMilliSecs, allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout, allowWorkflowsFlowTimeout = oldInterval, oldAttempt, oldRollback, oldFlow
 	})
+	if tc.flowTimeout > 0 {
+		allowWorkflowsFlowTimeout = tc.flowTimeout
+	}
 	allowWorkflowsRetryIntervalMilliSecs = 1
 	allowWorkflowsAttemptTimeout, allowWorkflowsRollbackTimeout = allowWorkflowsOrdinaryAttemptLimit, allowWorkflowsDefaultRollbackLimit
 	if tc.attemptTimeout > 0 {
@@ -2683,6 +2687,11 @@ func TestGitHubClient_AllowWorkflows_Context(t *testing.T) {
 			wantIs: context.Canceled},
 		{name: "reposMode=selected, actionsMode=selected, context deadline exceeded during the patterns write -> still restores the patterns", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "selected")}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsPutSelected: {allowWorkflowsHold}},
 			deadline: allowWorkflowsTimeoutCaseLimit, attemptTimeout: allowWorkflowsHoldSafetyLimit,
+			want:   []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsCallOriginal},
+			msgs:   []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantIs: context.DeadlineExceeded},
+		{name: "reposMode=selected, actionsMode=selected, the flow time limit is hit during the patterns write -> still restores the patterns", replies: allowWorkflowsReplies{allowWorkflowsGetPerms: {allowWorkflowsPermissionsReply("selected", "selected")}, allowWorkflowsGetSelected: {allowWorkflowsStored}, allowWorkflowsPutSelected: {allowWorkflowsHold, {}}},
+			flowTimeout: allowWorkflowsTimeoutCaseLimit, attemptTimeout: allowWorkflowsHoldSafetyLimit,
 			want:   []string{allowWorkflowsGetPerms, allowWorkflowsGetSelected, allowWorkflowsCallMerged, allowWorkflowsCallOriginal},
 			msgs:   []string{"failed step: update selected actions", "rolled back: patterns"},
 			wantIs: context.DeadlineExceeded},
