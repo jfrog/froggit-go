@@ -398,7 +398,7 @@ type VcsClient interface {
 	CreateBranch(ctx context.Context, owner, repository, sourceBranch, newBranch string) error
 
 	// AllowWorkflows enables GitHub Actions for the repository and allows the two Frogbot actions without weakening the
-	// organization policy; the organization policy is restored if the call fails.
+	// organization policy; if the call fails it attempts to restore the policy and reports any restore that failed.
 	// A failure after the input was validated is returned as *AllowWorkflowsError (use errors.As); a non-empty RestoreErrs
 	// means a restore failed, so the organization may be left changed.
 	AllowWorkflows(ctx context.Context, owner string, repoID int64) error
