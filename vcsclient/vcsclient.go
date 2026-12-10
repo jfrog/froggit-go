@@ -400,6 +400,8 @@ type VcsClient interface {
 	// AllowFrogbotWorkflow adds the repository to the organization's enabled repositories list and allows the two actions
 	// required for Frogbot without weakening the organization policy. A repository's own Actions setting is not changed.
 	// If the call fails it attempts to restore the policy and reports any restore that failed.
+	// The flow is limited to 20 seconds and the rollback runs on its own context for up to 15 more, even if ctx is cancelled,
+	// so the call can take about 35 seconds.
 	// A failure after the input was validated is returned as *AllowFrogbotWorkflowError (use errors.As); a non-empty RestoreErrs
 	// means a restore failed, so the organization may be left changed.
 	AllowFrogbotWorkflow(ctx context.Context, owner string, repoID int64) error
