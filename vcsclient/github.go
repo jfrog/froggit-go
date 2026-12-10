@@ -103,9 +103,9 @@ var githubOwnerPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // Overridden only by tests.
 var (
 	allowFrogbotWorkflowRetryIntervalMilliSecs = 500
-	allowFrogbotWorkflowAttemptTimeout         = 3 * time.Second
-	allowFrogbotWorkflowRollbackTimeout        = 15 * time.Second
-	allowFrogbotWorkflowFlowTimeout            = 20 * time.Second
+	allowFrogbotWorkflowAttemptTimeout         = 7 * time.Second
+	allowFrogbotWorkflowRollbackTimeout        = 35 * time.Second
+	allowFrogbotWorkflowFlowTimeout            = 47 * time.Second
 )
 
 type GitHubRateLimitExecutionHandler func() (*github.Response, error)
@@ -1578,10 +1578,15 @@ func (client *GitHubClient) runAllowFrogbotWorkflowSubCall(ctx context.Context, 
 		RetriesIntervalMilliSecs: allowFrogbotWorkflowRetryIntervalMilliSecs,
 		Logger:                   vcsutils.EmptyLogger{},
 	}
+	var failedAttempts []string
 	executor.ExecutionHandler = func() (bool, error) {
 		attemptCtx, cancel := context.WithTimeout(ctx, allowFrogbotWorkflowAttemptTimeout)
 		defer cancel()
+		attemptStart := time.Now()
 		callErr := client.runWithRateLimitRetries(func() (*github.Response, error) { return call(attemptCtx) })
+		if callErr != nil {
+			failedAttempts = append(failedAttempts, fmt.Sprintf("attempt %d failed after %s: %v", len(failedAttempts)+1, time.Since(attemptStart).Round(100*time.Millisecond), callErr))
+		}
 		if callErr == nil {
 			possiblyApplied = true
 			return false, nil
@@ -1598,6 +1603,9 @@ func (client *GitHubClient) runAllowFrogbotWorkflowSubCall(ctx context.Context, 
 		return true, callErr
 	}
 	err = executor.Execute()
+	if err != nil && len(failedAttempts) > 1 {
+		err = fmt.Errorf("%w (%s)", err, strings.Join(failedAttempts, " | "))
+	}
 	return possiblyApplied, err
 }
 

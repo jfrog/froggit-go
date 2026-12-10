@@ -2575,7 +2575,7 @@ func TestGitHubClient_AllowFrogbotWorkflow_Rollback(t *testing.T) {
 	tests := []allowFrogbotWorkflowCase{
 		{name: "reposMode=selected, actionsMode=selected, patterns write fails with 5xx -> restores the original patterns", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
 			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallMerged), allowFrogbotWorkflowCallOriginal)...),
-			msgs:       []string{"failed step: update selected actions", "rolled back: patterns"},
+			msgs:       []string{"attempt 1 failed after", "attempt 3 failed after", "failed step: update selected actions", "rolled back: patterns"},
 			wantStatus: http.StatusInternalServerError},
 		{name: "reposMode=all, actionsMode=selected, patterns write fails with 5xx -> restores the original patterns, no repo call", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
 			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallMerged), allowFrogbotWorkflowCallOriginal)...),
@@ -2595,7 +2595,7 @@ func TestGitHubClient_AllowFrogbotWorkflow_Rollback(t *testing.T) {
 			wantStatus: http.StatusForbidden},
 		{name: "reposMode=all, actionsMode=local_only, patterns write times out -> restores actions mode local_only with repos all", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "local_only")}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowHold)},
 			want:   append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallAllSel}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallFresh), allowFrogbotWorkflowCallAllLocal)...),
-			msgs:   []string{"failed step: update selected actions", "rolled back: actions mode"},
+			msgs:   []string{"attempt 1 failed after", "context deadline exceeded", "failed step: update selected actions", "rolled back: actions mode"},
 			wantIs: context.DeadlineExceeded, attemptTimeout: allowFrogbotWorkflowTimeoutCaseLimit},
 		{name: "reposMode=none, actionsMode=selected, repo add refused -> restores patterns, then repos mode none", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}},
 			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallOriginal, allowFrogbotWorkflowCallNone},

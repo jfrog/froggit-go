@@ -936,8 +936,8 @@ owner := "jfrog"
 repoID := int64(123456)
 
 // Allow the Frogbot workflows for the repository, without overwriting the organization's Actions policy.
-// The flow is limited to 20 seconds and the rollback of a failed call runs on its own context for up to 15 more,
-// even if ctx is cancelled, so the call can take about 35 seconds.
+// The flow is limited to 47 seconds and the rollback of a failed call runs on its own context for up to 35 more,
+// even if ctx is cancelled, so the call can take about 82 seconds.
 err = client.AllowFrogbotWorkflow(ctx, owner, repoID)
 
 // A failure is returned as *vcsclient.AllowFrogbotWorkflowError. A non-empty RestoreErrs means
