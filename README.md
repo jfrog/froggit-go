@@ -932,10 +932,23 @@ Notice - Allow Workflows is currently supported on GitHub only.
 ctx := context.Background()
 // Organization 
 owner := "jfrog"
+// GitHub's numeric repository ID
+repoID := int64(123456)
 
-// Allow workflows for the organization
-err = client.AllowWorkflows(ctx, owner)
+// Allow the Frogbot workflows for the repository, without overwriting the organization's Actions policy.
+// The flow is limited to 47 seconds and the rollback of a failed call runs on its own context for up to 35 more,
+// even if ctx is cancelled, so the call can take about 82 seconds.
+err = client.AllowFrogbotWorkflow(ctx, owner, repoID)
+
+// A failure is returned as *vcsclient.AllowFrogbotWorkflowError. A non-empty RestoreErrs means
+// the organization may be left changed because a restore failed.
+var allowErr *vcsclient.AllowFrogbotWorkflowError
+if errors.As(err, &allowErr) && len(allowErr.RestoreErrs) > 0 {
+	// ...
+}
 ```
+
+`AllowWorkflows(ctx, owner)` is the original method, unchanged, for callers that cannot provide a repository ID. It sets both the allowed actions and the enabled repositories of the whole organization to `all`, overwriting the organization's policy.
 
 #### Add Organization Secret
 

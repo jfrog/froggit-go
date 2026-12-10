@@ -18,19 +18,94 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-github/v74/github"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/jfrog/froggit-go/vcsutils"
 )
 
 const (
-	testSarifScanContent = "{\n    \"version\": \"2.1.0\",\n    \"$schema\": \"https://json.schemastore.org/sarif-2.1.0-rtm.5.json\",\n    \"runs\": [\n      {\n        \"tool\": {\n          \"driver\": {\n            \"informationUri\": \"https://jfrog.com/xray/\",\n            \"name\": \"Xray\",\n            \"rules\": [\n              {\n                \"id\": \"XRAY-174176\",\n                \"shortDescription\": null,\n                \"fullDescription\": {\n                  \"text\": \"json Package for Node.js lib/json.js _parseString() Function -d Argument Handling Local Code Execution Weakness\"\n                },\n                \"properties\": {\n                  \"security-severity\": \"8\"\n                }\n              }\n            ]\n          }\n        },\n        \"results\": [\n          {\n            \"ruleId\": \"XRAY-174176\",\n            \"ruleIndex\": 1,\n            \"message\": {\n              \"text\": \"json 9.0.6. Fixed in Versions: [11.0.0]\"\n            },\n            \"locations\": [\n              {\n                \"physicalLocation\": {\n                  \"artifactLocation\": {\n                    \"uri\": \"package.json\"\n                  }\n                }\n              }\n            ]\n          }\n        ]\n      }\n    ]\n  }"
-	mockOrgSecret        = "my-mock-secret"
+	testSarifScanContent                           = "{\n    \"version\": \"2.1.0\",\n    \"$schema\": \"https://json.schemastore.org/sarif-2.1.0-rtm.5.json\",\n    \"runs\": [\n      {\n        \"tool\": {\n          \"driver\": {\n            \"informationUri\": \"https://jfrog.com/xray/\",\n            \"name\": \"Xray\",\n            \"rules\": [\n              {\n                \"id\": \"XRAY-174176\",\n                \"shortDescription\": null,\n                \"fullDescription\": {\n                  \"text\": \"json Package for Node.js lib/json.js _parseString() Function -d Argument Handling Local Code Execution Weakness\"\n                },\n                \"properties\": {\n                  \"security-severity\": \"8\"\n                }\n              }\n            ]\n          }\n        },\n        \"results\": [\n          {\n            \"ruleId\": \"XRAY-174176\",\n            \"ruleIndex\": 1,\n            \"message\": {\n              \"text\": \"json 9.0.6. Fixed in Versions: [11.0.0]\"\n            },\n            \"locations\": [\n              {\n                \"physicalLocation\": {\n                  \"artifactLocation\": {\n                    \"uri\": \"package.json\"\n                  }\n                }\n              }\n            ]\n          }\n        ]\n      }\n    ]\n  }"
+	mockOrgSecret                                  = "my-mock-secret"
+	allowFrogbotWorkflowRepoID               int64 = 42
+	allowFrogbotWorkflowPermsPath                  = "/orgs/jfrog/actions/permissions"
+	allowFrogbotWorkflowSelectedPath               = allowFrogbotWorkflowPermsPath + "/selected-actions"
+	allowFrogbotWorkflowGetPerms                   = "GET " + allowFrogbotWorkflowPermsPath
+	allowFrogbotWorkflowPutPerms                   = "PUT " + allowFrogbotWorkflowPermsPath
+	allowFrogbotWorkflowGetSelected                = "GET " + allowFrogbotWorkflowSelectedPath
+	allowFrogbotWorkflowPutSelected                = "PUT " + allowFrogbotWorkflowSelectedPath
+	allowFrogbotWorkflowAddRepo                    = "PUT " + allowFrogbotWorkflowPermsPath + "/repositories/42"
+	allowFrogbotWorkflowCallNone                   = allowFrogbotWorkflowPutPerms + ` {"enabled_repositories":"none"}`
+	allowFrogbotWorkflowCallSwitch                 = allowFrogbotWorkflowPutPerms + ` {"enabled_repositories":"selected"}`
+	allowFrogbotWorkflowCallSelSel                 = allowFrogbotWorkflowPutPerms + ` {"allowed_actions":"selected","enabled_repositories":"selected"}`
+	allowFrogbotWorkflowCallSelLocal               = allowFrogbotWorkflowPutPerms + ` {"allowed_actions":"local_only","enabled_repositories":"selected"}`
+	allowFrogbotWorkflowCallAllSel                 = allowFrogbotWorkflowPutPerms + ` {"allowed_actions":"selected","enabled_repositories":"all"}`
+	allowFrogbotWorkflowCallAllLocal               = allowFrogbotWorkflowPutPerms + ` {"allowed_actions":"local_only","enabled_repositories":"all"}`
+	allowFrogbotWorkflowCallFresh                  = allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":false,"patterns_allowed":["actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`
+	allowFrogbotWorkflowCallMerged                 = allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["org/tool@v1","actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`
+	allowFrogbotWorkflowCallOriginal               = allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["org/tool@v1"],"verified_allowed":false}`
+	allowFrogbotWorkflowCallEmptyMerged            = allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`
+	allowFrogbotWorkflowCallEmptyOriginal          = allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":[],"verified_allowed":false}`
+	allowFrogbotWorkflowStoredBody                 = `{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["org/tool@v1"]}`
+	allowFrogbotWorkflowOrdinaryAttemptLimit       = 2 * time.Second
+	allowFrogbotWorkflowTimeoutCaseLimit           = 100 * time.Millisecond
+	allowFrogbotWorkflowDefaultRollbackLimit       = 5 * time.Second
+	allowFrogbotWorkflowHoldSafetyLimit            = 5 * time.Second
+	allowFrogbotWorkflowRefusedBody                = `{"message":"refused"}`
 )
+
+var (
+	allowFrogbotWorkflowStored        = allowFrogbotWorkflowReply{body: allowFrogbotWorkflowStoredBody}
+	allowFrogbotWorkflowErr5          = allowFrogbotWorkflowReply{status: http.StatusInternalServerError, body: `{"message":"boom"}`}
+	allowFrogbotWorkflowConflict      = allowFrogbotWorkflowReply{status: http.StatusConflict, body: `{"message":"conflict"}`}
+	allowFrogbotWorkflowRefused       = allowFrogbotWorkflowReply{status: http.StatusForbidden, body: allowFrogbotWorkflowRefusedBody}
+	allowFrogbotWorkflowUnprocessable = allowFrogbotWorkflowReply{status: http.StatusUnprocessableEntity, body: allowFrogbotWorkflowRefusedBody}
+	allowFrogbotWorkflowHold          = allowFrogbotWorkflowReply{hold: true}
+	allowFrogbotWorkflowRateLimit     = allowFrogbotWorkflowReply{
+		status:  http.StatusForbidden,
+		body:    `{"message":"API rate limit exceeded"}`,
+		headers: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)},
+	}
+)
+
+type allowFrogbotWorkflowReply struct {
+	status  int
+	body    string
+	headers map[string]string
+	hold    bool
+	cancel  bool
+}
+
+type allowFrogbotWorkflowReplies map[string][]allowFrogbotWorkflowReply
+
+type allowFrogbotWorkflowCase struct {
+	name            string
+	replies         allowFrogbotWorkflowReplies
+	want            []string
+	msgs            []string
+	wantStatus      int
+	wantIs          error
+	wantRate        bool
+	owner           string
+	repoID          int64
+	attemptTimeout  time.Duration
+	rollbackTimeout time.Duration
+	deadline        time.Duration
+	flowTimeout     time.Duration
+}
+
+type allowFrogbotWorkflowRecorder struct {
+	t       *testing.T
+	mu      sync.Mutex
+	calls   []string
+	replies allowFrogbotWorkflowReplies
+	cancel  context.CancelFunc
+}
 
 func TestGitHubClient_Connection(t *testing.T) {
 	ctx := context.Background()
@@ -1220,6 +1295,7 @@ func TestGitHubClient_AllowWorkflows(t *testing.T) {
 	defer cleanUp()
 	err := client.AllowWorkflows(ctx, owner)
 	assert.NoError(t, err)
+	assert.Error(t, client.AllowWorkflows(ctx, ""))
 	client = createBadGitHubClient(t)
 	err = client.AllowWorkflows(ctx, owner)
 	assert.Error(t, err)
@@ -2190,4 +2266,492 @@ func TestGitHubClient_CommitAndPushFiles_SingleFileUpdate(t *testing.T) {
 		[]FileToCommit{{Path: path, Content: "name: jfrog-github-oidc-example\non:\n  workflow_dispatch:\n"}})
 	assert.NoError(t, err)
 	assert.Equal(t, existingSHA, putSHA)
+}
+
+func (rec *allowFrogbotWorkflowRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	assert.Equal(rec.t, "Bearer "+token, r.Header.Get("Authorization"))
+	raw, _ := io.ReadAll(r.Body)
+	key := r.Method + " " + r.URL.Path
+	entry := key
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var decoded map[string]any
+		if !assert.NoError(rec.t, json.Unmarshal(raw, &decoded)) {
+			http.Error(w, "malformed request body", http.StatusBadRequest)
+			return
+		}
+		normalized, err := json.Marshal(decoded)
+		if !assert.NoError(rec.t, err) {
+			http.Error(w, "malformed request body", http.StatusBadRequest)
+			return
+		}
+		entry += " " + string(normalized)
+	}
+
+	rec.mu.Lock()
+	rec.calls = append(rec.calls, entry)
+	var reply allowFrogbotWorkflowReply
+	if queue := rec.replies[key]; len(queue) > 0 {
+		reply = queue[0]
+		rec.replies[key] = queue[1:]
+	}
+	cancel := rec.cancel
+	rec.mu.Unlock()
+
+	if reply.cancel {
+		cancel()
+	}
+	if reply.hold {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(allowFrogbotWorkflowHoldSafetyLimit):
+		}
+		return
+	}
+	for k, v := range reply.headers {
+		w.Header().Set(k, v)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	status, body := reply.status, reply.body
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if body == "" {
+		body = "{}"
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
+func allowFrogbotWorkflowRepeat[T any](n int, v T) []T {
+	out := make([]T, n)
+	for i := range out {
+		out[i] = v
+	}
+	return out
+}
+
+func allowFrogbotWorkflowPermissionsReply(repos, actions string) allowFrogbotWorkflowReply {
+	body := `{"enabled_repositories":"` + repos + `"`
+	if actions != "" {
+		body += `,"allowed_actions":"` + actions + `"`
+	}
+	return allowFrogbotWorkflowReply{body: body + "}"}
+}
+
+func runAllowFrogbotWorkflowCase(t *testing.T, tc allowFrogbotWorkflowCase) ([]string, error) {
+	t.Helper()
+	oldInterval, oldAttempt, oldRollback, oldFlow := allowFrogbotWorkflowRetryIntervalMilliSecs, allowFrogbotWorkflowAttemptTimeout, allowFrogbotWorkflowRollbackTimeout, allowFrogbotWorkflowFlowTimeout
+	t.Cleanup(func() {
+		allowFrogbotWorkflowRetryIntervalMilliSecs, allowFrogbotWorkflowAttemptTimeout, allowFrogbotWorkflowRollbackTimeout, allowFrogbotWorkflowFlowTimeout = oldInterval, oldAttempt, oldRollback, oldFlow
+	})
+	if tc.flowTimeout > 0 {
+		allowFrogbotWorkflowFlowTimeout = tc.flowTimeout
+	}
+	allowFrogbotWorkflowRetryIntervalMilliSecs = 1
+	allowFrogbotWorkflowAttemptTimeout, allowFrogbotWorkflowRollbackTimeout = allowFrogbotWorkflowOrdinaryAttemptLimit, allowFrogbotWorkflowDefaultRollbackLimit
+	if tc.attemptTimeout > 0 {
+		allowFrogbotWorkflowAttemptTimeout = tc.attemptTimeout
+	}
+	if tc.rollbackTimeout > 0 {
+		allowFrogbotWorkflowRollbackTimeout = tc.rollbackTimeout
+	}
+
+	rec := &allowFrogbotWorkflowRecorder{t: t, replies: tc.replies}
+	server := httptest.NewServer(rec)
+	defer server.Close()
+	client, err := NewGitHubClient(VcsInfo{APIEndpoint: server.URL, Token: token, DisableRateLimitRetries: true}, vcsutils.EmptyLogger{})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if tc.deadline > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), tc.deadline)
+	}
+	defer cancel()
+	rec.cancel = cancel
+
+	owner, repoID := "jfrog", allowFrogbotWorkflowRepoID
+	if tc.owner != "" {
+		owner, repoID = tc.owner, tc.repoID
+	}
+	err = client.AllowFrogbotWorkflow(ctx, owner, repoID)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return rec.calls, err
+}
+
+func assertAllowFrogbotWorkflowCase(t *testing.T, tc allowFrogbotWorkflowCase) {
+	t.Helper()
+	calls, err := runAllowFrogbotWorkflowCase(t, tc)
+	assert.Equal(t, tc.want, calls)
+	if len(tc.msgs) == 0 && tc.wantStatus == 0 && tc.wantIs == nil && !tc.wantRate {
+		assert.NoError(t, err)
+		return
+	}
+	require.Error(t, err)
+	msg := err.Error()
+	var allowErr *AllowFrogbotWorkflowError
+	if strings.Contains(msg, "failed step:") {
+		require.ErrorAs(t, err, &allowErr)
+		assert.NotEmpty(t, allowErr.FailedStep)
+		assert.Contains(t, msg, "failed step: "+allowErr.FailedStep)
+		assert.Equal(t, strings.Contains(msg, "rollback restore"), len(allowErr.RestoreErrs) > 0)
+	} else {
+		assert.False(t, errors.As(err, &allowErr), "input validation errors are not an AllowFrogbotWorkflowError: %q", msg)
+	}
+	pos := 0
+	for _, m := range tc.msgs {
+		i := strings.Index(msg[pos:], m)
+		require.GreaterOrEqual(t, i, 0, "%q missing or out of order in %q", m, msg)
+		pos += i + len(m)
+	}
+	if i := strings.Index(msg, "failed step:"); i >= 0 {
+		assert.Positive(t, i, "original error must come first: %q", msg)
+	}
+	if tc.wantStatus != 0 {
+		var errResp *github.ErrorResponse
+		require.ErrorAs(t, err, &errResp)
+		assert.Equal(t, tc.wantStatus, errResp.Response.StatusCode)
+	}
+	if tc.wantIs != nil {
+		assert.ErrorIs(t, err, tc.wantIs)
+	}
+	if tc.wantRate {
+		var rateErr *github.RateLimitError
+		assert.ErrorAs(t, err, &rateErr)
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_Flow(t *testing.T) {
+	tests := []allowFrogbotWorkflowCase{
+		{name: "reposMode=all, actionsMode=all -> no-op", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "all")}},
+			want: []string{allowFrogbotWorkflowGetPerms}},
+		{name: "reposMode=all, actionsMode=local_only -> switches actions mode to selected and writes a fresh list", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "local_only")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallAllSel, allowFrogbotWorkflowCallFresh}},
+		{name: "reposMode=all, actionsMode=selected, a pattern is missing -> merges the patterns and adds no repo", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged}},
+		{name: "reposMode=all, actionsMode=selected, both patterns present -> no write at all", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {{body: `{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["org/tool@v1","actions/checkout@v*","jfrog/frogbot@v*"]}`}}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected}},
+		{name: "reposMode=selected, actionsMode=all -> only adds the repo, never reads or writes the allow list", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "all")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected -> merges the patterns and adds the repo", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=local_only -> switches actionsMode to selected, writes a fresh list and adds the repo", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "local_only")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallFresh, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=none, actionsMode=all -> switches repos mode to selected alone, re-reads permissions and adds the repo", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "all")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=none, actionsMode=selected -> switches repos mode to selected alone, re-reads, merges the patterns and adds the repo", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=none, actionsMode=local_only -> switches repos mode to selected alone, re-reads, switches actions mode, writes a fresh list and adds the repo", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "local_only")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallFresh, allowFrogbotWorkflowAddRepo}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_ActionsPatternsMerge(t *testing.T) {
+	selected := allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "selected")}}
+	withStored := func(body string) allowFrogbotWorkflowReplies {
+		return allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: selected[allowFrogbotWorkflowGetPerms], allowFrogbotWorkflowGetSelected: {{body: body}}}
+	}
+	tests := []allowFrogbotWorkflowCase{
+		{name: "reposMode=selected, actionsMode=selected, stored list has neither pattern -> appends both after the existing ones", replies: withStored(allowFrogbotWorkflowStoredBody),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list has only actions/checkout@v* -> appends only jfrog/frogbot@v*", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["actions/checkout@v*"]}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallEmptyMerged, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list has only jfrog/frogbot@v* -> appends only actions/checkout@v*", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["jfrog/frogbot@v*"]}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["jfrog/frogbot@v*","actions/checkout@v*"],"verified_allowed":false}`, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list has the narrower actions/checkout@v4 -> keeps it and appends both v* patterns", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["actions/checkout@v4"]}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["actions/checkout@v4","actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list has the broader actions/checkout@* -> keeps it and appends both v* patterns", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["actions/checkout@*"]}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":true,"patterns_allowed":["actions/checkout@*","actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":false}`, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list has both patterns -> skips the patterns write", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["jfrog/frogbot@v*","actions/checkout@v*"]}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list is empty -> writes both patterns", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallEmptyMerged, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored list is missing -> writes both patterns", replies: withStored(`{"github_owned_allowed":true,"verified_allowed":false}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallEmptyMerged, allowFrogbotWorkflowAddRepo}},
+		{name: "reposMode=selected, actionsMode=selected, stored github_owned=false and verified=true -> writes both patterns and echoes both flags", replies: withStored(`{"github_owned_allowed":false,"verified_allowed":true,"patterns_allowed":[]}`),
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowPutSelected + ` {"github_owned_allowed":false,"patterns_allowed":["actions/checkout@v*","jfrog/frogbot@v*"],"verified_allowed":true}`, allowFrogbotWorkflowAddRepo}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
+}
+
+func TestAllowFrogbotWorkflowError(t *testing.T) {
+	cause := errors.New("github is down")
+	restoreErr := fmt.Errorf("rollback restore patterns failed after 3 attempts: %w", errors.New("restore failed"))
+	tests := []struct {
+		name    string
+		err     *AllowFrogbotWorkflowError
+		wantMsg string
+	}{
+		{name: "nothing was written - no rollback needed", err: &AllowFrogbotWorkflowError{Err: cause, FailedStep: "get permissions"},
+			wantMsg: "github is down; failed step: get permissions; rolled back: nothing"},
+		{name: "every restore succeeded", err: &AllowFrogbotWorkflowError{Err: cause, FailedStep: "enable repository", RolledBack: []string{"patterns", "repos mode"}},
+			wantMsg: "github is down; failed step: enable repository; rolled back: patterns, repos mode"},
+		{name: "one restore succeeded and one failed", err: &AllowFrogbotWorkflowError{Err: cause, FailedStep: "enable repository", RolledBack: []string{"repos mode"}, RestoreErrs: []error{restoreErr}},
+			wantMsg: "github is down; failed step: enable repository; rolled back: repos mode; " + restoreErr.Error()},
+		{name: "repository add outcome unknown", err: &AllowFrogbotWorkflowError{Err: cause, FailedStep: "enable repository", RolledBack: []string{"patterns"}, RepoMayBeEnabled: true},
+			wantMsg: "github is down; failed step: enable repository; rolled back: patterns; repository may have been enabled"},
+		{name: "every restore failed", err: &AllowFrogbotWorkflowError{Err: cause, FailedStep: "enable repository", RestoreErrs: []error{restoreErr}},
+			wantMsg: "github is down; failed step: enable repository; rolled back: none succeeded (org may be changed); " + restoreErr.Error()},
+		{name: "a newline inside a GitHub message becomes a separator", err: &AllowFrogbotWorkflowError{Err: fmt.Errorf("first line\nsecond line: %w", cause), FailedStep: "get permissions"},
+			wantMsg: "first line; second line: github is down; failed step: get permissions; rolled back: nothing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error = tt.err
+			assert.Equal(t, tt.wantMsg, err.Error())
+			assert.ErrorIs(t, err, cause)
+			for _, restore := range tt.err.RestoreErrs {
+				assert.ErrorIs(t, err, restore)
+			}
+			var target *AllowFrogbotWorkflowError
+			assert.ErrorAs(t, fmt.Errorf("wrapped: %w", err), &target)
+		})
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_AcceptsValidOwnerNames(t *testing.T) {
+	tests := []string{
+		"jfrog",
+		"a",
+		"A1b2",
+		"my-org",
+		"my-org-2",
+		"a--b",
+		"-legacy-",
+		"octocat_acme",
+		"123456",
+		strings.Repeat("a", 39),
+	}
+	for _, owner := range tests {
+		t.Run(owner, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"enabled_repositories":"all","allowed_actions":"all"}`))
+			}))
+			defer server.Close()
+			client, err := NewGitHubClient(VcsInfo{APIEndpoint: server.URL, Token: token, DisableRateLimitRetries: true}, vcsutils.EmptyLogger{})
+			require.NoError(t, err)
+
+			assert.NoError(t, client.AllowFrogbotWorkflow(context.Background(), owner, allowFrogbotWorkflowRepoID))
+		})
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_RejectsInvalidInput(t *testing.T) {
+	tests := []allowFrogbotWorkflowCase{
+		{name: "owner is blank -> rejected before any call", owner: " ", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"required parameter 'owner' is missing"}},
+		{name: "owner has a slash -> rejected before any call", owner: "a/b", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a question mark -> rejected before any call", owner: "x?y", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner is a dot segment -> rejected before any call", owner: "..", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a space -> rejected before any call", owner: "my org", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a percent sign -> rejected before any call", owner: "a%2Fb", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a hash -> rejected before any call", owner: "a#b", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "repoID is 0 -> rejected before any call", owner: owner, repoID: 0, msgs: []string{"'repoID' must be positive"}},
+		{name: "repoID is negative -> rejected before any call", owner: owner, repoID: -1, msgs: []string{"'repoID' must be positive"}},
+		{name: "Invalid repoMode -> fails with no writes", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("bogus", "all")}}, want: []string{allowFrogbotWorkflowGetPerms},
+			msgs: []string{`unexpected enabled_repositories value "bogus"`, "failed step: get permissions", "rolled back: nothing"}},
+		{name: "Invalid actions mode -> fails with no writes", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "bogus")}}, want: []string{allowFrogbotWorkflowGetPerms},
+			msgs: []string{`unexpected allowed_actions value "bogus"`, "failed step: get permissions", "rolled back: nothing"}},
+		{name: "Missing actionsMode -> fails with no writes", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "")}}, want: []string{allowFrogbotWorkflowGetPerms},
+			msgs: []string{`unexpected allowed_actions value ""`, "failed step: get permissions", "rolled back: nothing"}},
+		{name: "reposMode=none, actionsMode missing after the repos switch -> fails and restores repos mode none only", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallNone},
+			msgs: []string{`unexpected allowed_actions value ""`, "failed step: get permissions", "rolled back: repos mode"}},
+		{name: "reposMode=none, actionsMode is invalid after the repos switch -> fails and restores repos mode none only", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "bogus")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallNone},
+			msgs: []string{`unexpected allowed_actions value "bogus"`, "failed step: get permissions", "rolled back: repos mode"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_Rollback(t *testing.T) {
+	selected := allowFrogbotWorkflowPermissionsReply("selected", "selected")
+	tests := []allowFrogbotWorkflowCase{
+		{name: "reposMode=selected, actionsMode=selected, patterns write fails with 5xx -> restores the original patterns", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallMerged), allowFrogbotWorkflowCallOriginal)...),
+			msgs:       []string{"attempt 1 failed after", "attempt 3 failed after", "failed step: update selected actions", "rolled back: patterns"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=all, actionsMode=selected, patterns write fails with 5xx -> restores the original patterns, no repo call", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallMerged), allowFrogbotWorkflowCallOriginal)...),
+			msgs:       []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=selected, actionsMode=selected, repo add fails with 5xx on all 3 attempts -> restores the original patterns and reports the repo may be enabled", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowAddRepo), allowFrogbotWorkflowCallOriginal)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns; repository may have been enabled"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused -> restores the original patterns", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, stored list is empty, repo add refused -> restores the empty list explicitly", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {{body: `{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}`}}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallEmptyMerged, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallEmptyOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=all, actionsMode=local_only, patterns write times out -> restores actions mode local_only with repos all", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "local_only")}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowHold)},
+			want:   append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallAllSel}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallFresh), allowFrogbotWorkflowCallAllLocal)...),
+			msgs:   []string{"attempt 1 failed after", "context deadline exceeded", "failed step: update selected actions", "rolled back: actions mode"},
+			wantIs: context.DeadlineExceeded, attemptTimeout: allowFrogbotWorkflowTimeoutCaseLimit},
+		{name: "reposMode=none, actionsMode=selected, repo add refused -> restores patterns, then repos mode none", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallOriginal, allowFrogbotWorkflowCallNone},
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns, repos mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=local_only, repo add refused -> restores actions mode, then repos mode none", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "local_only")}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallFresh, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallSelLocal, allowFrogbotWorkflowCallNone},
+			msgs:       []string{"failed step: enable repository", "rolled back: actions mode, repos mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=all, repo add refused -> restores repos mode none alone", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "all")}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallNone},
+			msgs:       []string{"failed step: enable repository", "rolled back: repos mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, repos switch fails with 5xx -> restores repos mode none", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", "")}, allowFrogbotWorkflowPutPerms: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
+			want:       append(append([]string{allowFrogbotWorkflowGetPerms}, allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallSwitch)...), allowFrogbotWorkflowCallNone),
+			msgs:       []string{"failed step: update permissions", "rolled back: repos mode"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=selected, actionsMode=local_only, actions mode write fails with 5xx -> restores actions mode local_only", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "local_only")}, allowFrogbotWorkflowPutPerms: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
+			want:       append(append([]string{allowFrogbotWorkflowGetPerms}, allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallSelSel)...), allowFrogbotWorkflowCallSelLocal),
+			msgs:       []string{"failed step: update permissions", "rolled back: actions mode"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=all, actionsMode=local_only, patterns write refused (403) -> restores actions mode local_only with repos all", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "local_only")}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallAllSel, allowFrogbotWorkflowCallFresh, allowFrogbotWorkflowCallAllLocal},
+			msgs:       []string{"failed step: update selected actions", "rolled back: actions mode"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add hits a rate limit -> not retried, restores the original patterns, error stays a RateLimitError", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRateLimit}},
+			want:     []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallOriginal},
+			msgs:     []string{"failed step: enable repository", "rolled back: patterns"},
+			wantRate: true},
+		{name: "reposMode=all, actionsMode=local_only, patterns write hits a rate limit -> not retried, restores actions mode local_only, error stays a RateLimitError", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "local_only")}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowRateLimit}},
+			want:     []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallAllSel, allowFrogbotWorkflowCallFresh, allowFrogbotWorkflowCallAllLocal},
+			msgs:     []string{"failed step: update selected actions", "rolled back: actions mode"},
+			wantRate: true},
+		{name: "reposMode=none, repos switch refused (403) -> nothing is rolled back", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", "")}, allowFrogbotWorkflowPutPerms: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch},
+			msgs:       []string{"failed step: update permissions", "rolled back: nothing"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=local_only, actions mode write refused (422) -> nothing is rolled back", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "local_only")}, allowFrogbotWorkflowPutPerms: {allowFrogbotWorkflowUnprocessable}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel},
+			msgs:       []string{"failed step: update permissions", "rolled back: nothing"},
+			wantStatus: http.StatusUnprocessableEntity},
+		{name: "reposMode=selected, actionsMode=selected, patterns write refused (403) -> nothing is rolled back", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged},
+			msgs:       []string{"failed step: update selected actions", "rolled back: nothing"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=local_only, actions mode write fails with 5xx then is refused (422) -> still restores actions mode local_only", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "local_only")}, allowFrogbotWorkflowPutPerms: {allowFrogbotWorkflowErr5, allowFrogbotWorkflowUnprocessable}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallSelLocal},
+			msgs:       []string{"failed step: update permissions", "rolled back: actions mode"},
+			wantStatus: http.StatusUnprocessableEntity},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_RestoreFailures(t *testing.T) {
+	selected := allowFrogbotWorkflowPermissionsReply("selected", "selected")
+	tests := []allowFrogbotWorkflowCase{
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore fails with 5xx on all 3 attempts -> error reports the failed restore", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}, allowFrogbotWorkflowPutSelected: append([]allowFrogbotWorkflowReply{{}}, allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)...)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo}, allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallOriginal)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore patterns failed after 3 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore refused -> not retried, error reports 1 attempt", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}, allowFrogbotWorkflowPutSelected: {{}, allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore patterns failed after 1 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=selected, repo add refused, patterns restore fails -> repos mode none is still restored", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}, allowFrogbotWorkflowPutSelected: append([]allowFrogbotWorkflowReply{{}}, allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)...)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallOriginal), allowFrogbotWorkflowCallNone)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: repos mode", "rollback restore patterns failed after 3 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=none, actionsMode=local_only, repo add refused, both restores fail -> error reports both failed restores", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "local_only")}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}, allowFrogbotWorkflowPutPerms: append([]allowFrogbotWorkflowReply{{}, {}}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5), allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)...)...)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallFresh, allowFrogbotWorkflowAddRepo}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallSelLocal), allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallNone)...)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore actions mode failed after 3 attempts", "rollback restore repos mode failed after 3 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore hits the rollback time limit -> error reports 1 attempt", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}, allowFrogbotWorkflowPutSelected: {{}, allowFrogbotWorkflowHold}},
+			attemptTimeout: allowFrogbotWorkflowHoldSafetyLimit, rollbackTimeout: allowFrogbotWorkflowTimeoutCaseLimit,
+			want:       []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo, allowFrogbotWorkflowCallOriginal},
+			msgs:       []string{"failed step: enable repository", "rolled back: none succeeded (org may be changed)", "rollback restore patterns failed after 1 attempts"},
+			wantStatus: http.StatusForbidden},
+		{name: "reposMode=selected, actionsMode=selected, repo add refused, patterns restore fails twice then succeeds -> rolled back after 3 attempts", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {selected}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowAddRepo: {allowFrogbotWorkflowRefused}, allowFrogbotWorkflowPutSelected: {{}, allowFrogbotWorkflowErr5, allowFrogbotWorkflowErr5, {}}},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowAddRepo}, allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallOriginal)...),
+			msgs:       []string{"failed step: enable repository", "rolled back: patterns"},
+			wantStatus: http.StatusForbidden},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_Retries(t *testing.T) {
+	tests := []allowFrogbotWorkflowCase{
+		{name: "reposMode=all, actionsMode=all, first read fails with 5xx -> retried and succeeds", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowErr5, allowFrogbotWorkflowPermissionsReply("all", "all")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetPerms}},
+		{name: "reposMode=all, actionsMode=all, first read times out -> retried and succeeds", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowHold, allowFrogbotWorkflowPermissionsReply("all", "all")}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetPerms}, attemptTimeout: allowFrogbotWorkflowTimeoutCaseLimit},
+		{name: "first read fails with 5xx on all 3 attempts -> fails after 3 attempts, nothing rolled back", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowErr5)},
+			want:       allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowGetPerms),
+			msgs:       []string{"failed step: get permissions", "rolled back: nothing"},
+			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=all, actionsMode=selected, patterns write gets 409 then succeeds -> retried, no rollback", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowConflict, {}}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallMerged}},
+		{name: "reposMode=all, actionsMode=selected, patterns write times out, then gets 409, then succeeds -> retried, no rollback", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowHold, allowFrogbotWorkflowConflict, {}}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallMerged}, attemptTimeout: allowFrogbotWorkflowTimeoutCaseLimit},
+		{name: "reposMode=all, actionsMode=selected, patterns write gets 409 on all 3 attempts -> fails after 3 attempts and restores the original patterns", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowConflict)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallMerged), allowFrogbotWorkflowCallOriginal)...),
+			msgs:       []string{"attempt 1 failed after", "failed step: update selected actions", "rolled back: patterns"},
+			wantStatus: http.StatusConflict},
+		{name: "first read refused (403) -> not retried", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowRefused}},
+			want:       []string{allowFrogbotWorkflowGetPerms},
+			msgs:       []string{"failed step: get permissions", "rolled back: nothing"},
+			wantStatus: http.StatusForbidden},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_PreservesGitHubErrorTypes(t *testing.T) {
+	tests := []allowFrogbotWorkflowCase{
+		{name: "first read returns 404 -> error is a go-github ErrorResponse with status 404", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {{status: http.StatusNotFound, body: allowFrogbotWorkflowRefusedBody}}},
+			want: []string{allowFrogbotWorkflowGetPerms}, wantStatus: http.StatusNotFound},
+		{name: "first read hits a rate limit -> error is a go-github RateLimitError and is not retried", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowRateLimit}},
+			want: []string{allowFrogbotWorkflowGetPerms}, wantRate: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
+}
+
+func TestGitHubClient_AllowFrogbotWorkflow_Context(t *testing.T) {
+	tests := []allowFrogbotWorkflowCase{
+		{name: "reposMode=selected, actionsMode=local_only, context cancelled during the actions mode write -> restores actions mode on a fresh context", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "local_only")}, allowFrogbotWorkflowPutPerms: {{cancel: true, hold: true}}},
+			want:   []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallSelLocal},
+			msgs:   []string{"failed step: update permissions", "rolled back: actions mode"},
+			wantIs: context.Canceled},
+		{name: "reposMode=selected, actionsMode=selected, context cancelled during the patterns write -> restores patterns on a fresh context", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {{cancel: true, hold: true}}},
+			want:   []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallOriginal},
+			msgs:   []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantIs: context.Canceled},
+		{name: "reposMode=none, actionsMode=local_only, context cancelled during the actions mode write -> restores actions mode, then repos mode none", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("none", ""), allowFrogbotWorkflowPermissionsReply("selected", "local_only")}, allowFrogbotWorkflowPutPerms: {{}, {cancel: true, hold: true}}},
+			want:   []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSwitch, allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowCallSelSel, allowFrogbotWorkflowCallSelLocal, allowFrogbotWorkflowCallNone},
+			msgs:   []string{"failed step: update permissions", "rolled back: actions mode, repos mode"},
+			wantIs: context.Canceled},
+		{name: "reposMode=selected, actionsMode=selected, context deadline exceeded during the patterns write -> still restores the patterns", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowHold}},
+			deadline: allowFrogbotWorkflowTimeoutCaseLimit, attemptTimeout: allowFrogbotWorkflowHoldSafetyLimit,
+			want:   []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallOriginal},
+			msgs:   []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantIs: context.DeadlineExceeded},
+		{name: "reposMode=selected, actionsMode=selected, the flow time limit is hit during the patterns write -> still restores the patterns", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("selected", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowHold, {}}},
+			flowTimeout: allowFrogbotWorkflowTimeoutCaseLimit, attemptTimeout: allowFrogbotWorkflowHoldSafetyLimit,
+			want:   []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallOriginal},
+			msgs:   []string{"failed step: update selected actions", "rolled back: patterns"},
+			wantIs: context.DeadlineExceeded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { assertAllowFrogbotWorkflowCase(t, tc) })
+	}
 }

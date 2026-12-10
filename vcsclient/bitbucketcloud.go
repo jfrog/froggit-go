@@ -951,6 +951,10 @@ func (client *BitbucketCloudClient) CreateBranch(ctx context.Context, owner, rep
 	return errBitbucketCreateBranchNotSupported
 }
 
+func (client *BitbucketCloudClient) AllowFrogbotWorkflow(ctx context.Context, owner string, repoID int64) error {
+	return errBitbucketAllowWorkflowsNotSupported
+}
+
 func (client *BitbucketCloudClient) AllowWorkflows(ctx context.Context, owner string) error {
 	return errBitbucketAllowWorkflowsNotSupported
 }
