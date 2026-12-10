@@ -397,16 +397,16 @@ type VcsClient interface {
 	// CreateBranch creates a new branch in the specified repository using the provided source branch as a base.
 	CreateBranch(ctx context.Context, owner, repository, sourceBranch, newBranch string) error
 
-	// AllowWorkflows enables GitHub Actions for the repository and allows the two Frogbot actions without weakening the
+	// AllowFrogbotWorkflow enables GitHub Actions for the repository and allows the two Frogbot actions without weakening the
 	// organization policy; if the call fails it attempts to restore the policy and reports any restore that failed.
-	// A failure after the input was validated is returned as *AllowWorkflowsError (use errors.As); a non-empty RestoreErrs
+	// A failure after the input was validated is returned as *AllowFrogbotWorkflowError (use errors.As); a non-empty RestoreErrs
 	// means a restore failed, so the organization may be left changed.
-	AllowWorkflows(ctx context.Context, owner string, repoID int64) error
+	AllowFrogbotWorkflow(ctx context.Context, owner string, repoID int64) error
 
-	// AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the organization to "all",
+	// AllowWorkflows sets both the allowed actions and the enabled repositories of the organization to "all",
 	// overwriting the organization's policy. Legacy flow, kept for callers that cannot provide a repository ID and to be
-	// removed later. Use AllowWorkflows.
-	AllowWorkflowsDeprecated(ctx context.Context, owner string) error
+	// removed later.
+	AllowWorkflows(ctx context.Context, owner string) error
 
 	// TriggerWorkflow sends a repository_dispatch event to trigger a workflow in the given repository.
 	// eventType is a custom webhook event name. (Required), Workflows can listen to this event type

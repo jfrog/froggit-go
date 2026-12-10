@@ -837,11 +837,11 @@ func (client *GitLabClient) CreateBranch(ctx context.Context, owner, repository,
 	return errGitLabCreateBranchNotSupported
 }
 
-func (client *GitLabClient) AllowWorkflows(ctx context.Context, owner string, repoID int64) error {
+func (client *GitLabClient) AllowFrogbotWorkflow(ctx context.Context, owner string, repoID int64) error {
 	return errGitLabAllowWorkflowsNotSupported
 }
 
-func (client *GitLabClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
+func (client *GitLabClient) AllowWorkflows(ctx context.Context, owner string) error {
 	return errGitLabAllowWorkflowsNotSupported
 }
 

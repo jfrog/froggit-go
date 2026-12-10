@@ -44,22 +44,22 @@ const (
 	actionsModeNone      = "none"
 	actionsModeLocalOnly = "local_only"
 
-	allowWorkflowsStepGetPermissions    = "get permissions"
-	allowWorkflowsStepUpdatePermissions = "update permissions"
-	allowWorkflowsStepGetSelected       = "get selected actions"
-	allowWorkflowsStepUpdateSelected    = "update selected actions"
-	allowWorkflowsStepEnableRepository  = "enable repository"
+	allowFrogbotWorkflowStepGetPermissions    = "get permissions"
+	allowFrogbotWorkflowStepUpdatePermissions = "update permissions"
+	allowFrogbotWorkflowStepGetSelected       = "get selected actions"
+	allowFrogbotWorkflowStepUpdateSelected    = "update selected actions"
+	allowFrogbotWorkflowStepEnableRepository  = "enable repository"
 
-	allowWorkflowsRestorePatterns    = "patterns"
-	allowWorkflowsRestoreActionsMode = "actions mode"
-	allowWorkflowsRestoreReposMode   = "repos mode"
+	allowFrogbotWorkflowRestorePatterns    = "patterns"
+	allowFrogbotWorkflowRestoreActionsMode = "actions mode"
+	allowFrogbotWorkflowRestoreReposMode   = "repos mode"
 
-	allowWorkflowsMaxAttempts = 3
+	allowFrogbotWorkflowMaxAttempts = 3
 
 	selectedActionsPathFormat = "orgs/%v/actions/permissions/selected-actions"
 )
 
-type allowWorkflowsRun struct {
+type allowFrogbotWorkflowRun struct {
 	owner  string
 	repoID int64
 	// originalReposMode (as read from GitHub) can be: all, selected or none
@@ -73,8 +73,8 @@ type allowWorkflowsRun struct {
 	repoAddPossiblyApplied  bool
 }
 
-// AllowWorkflowsError is returned by AllowWorkflows when the flow fails after its input was validated.
-type AllowWorkflowsError struct {
+// AllowFrogbotWorkflowError is returned by AllowFrogbotWorkflow when the flow fails after its input was validated.
+type AllowFrogbotWorkflowError struct {
 	Err              error
 	FailedStep       string
 	RolledBack       []string
@@ -82,7 +82,7 @@ type AllowWorkflowsError struct {
 	RepoMayBeEnabled bool
 }
 
-type allowWorkflowsRestore struct {
+type allowFrogbotWorkflowRestore struct {
 	name string
 	call func(ctx context.Context) (*github.Response, error)
 }
@@ -97,10 +97,10 @@ var rateLimitRetryStatuses = []int{http.StatusForbidden, http.StatusTooManyReque
 
 // Overridden only by tests.
 var (
-	allowWorkflowsRetryIntervalMilliSecs = 500
-	allowWorkflowsAttemptTimeout         = 3 * time.Second
-	allowWorkflowsRollbackTimeout        = 15 * time.Second
-	allowWorkflowsFlowTimeout            = 20 * time.Second
+	allowFrogbotWorkflowRetryIntervalMilliSecs = 500
+	allowFrogbotWorkflowAttemptTimeout         = 3 * time.Second
+	allowFrogbotWorkflowRollbackTimeout        = 15 * time.Second
+	allowFrogbotWorkflowFlowTimeout            = 20 * time.Second
 )
 
 type GitHubRateLimitExecutionHandler func() (*github.Response, error)
@@ -1348,10 +1348,10 @@ func (client *GitHubClient) CreateOrgVariable(ctx context.Context, owner, variab
 	return err
 }
 
-// AllowWorkflowsDeprecated sets both the allowed actions and the enabled repositories of the whole organization to "all",
-// overwriting the organization's policy. Legacy flow, kept for callers that cannot provide a repository ID and to be
-// removed later. Use AllowWorkflows, which never widens the organization policy.
-func (client *GitHubClient) AllowWorkflowsDeprecated(ctx context.Context, owner string) error {
+// AllowWorkflows sets both the allowed actions and the enabled repositories of the whole organization to "all",
+// overwriting the organization's policy. Legacy flow, kept for callers that cannot provide a repository ID.
+// Use AllowFrogbotWorkflow, which never widens the organization policy.
+func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string) error {
 	err := validateParametersNotBlank(map[string]string{"owner": owner})
 	if err != nil {
 		return err
@@ -1369,30 +1369,30 @@ func (client *GitHubClient) AllowWorkflowsDeprecated(ctx context.Context, owner 
 	return err
 }
 
-func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string, repoID int64) error {
+func (client *GitHubClient) AllowFrogbotWorkflow(ctx context.Context, owner string, repoID int64) error {
 	if err := validateParametersNotBlank(map[string]string{"owner": owner}); err != nil {
 		return err
 	}
 	if repoID <= 0 {
 		return fmt.Errorf("validation failed: required parameter 'repoID' must be positive")
 	}
-	run := &allowWorkflowsRun{owner: owner, repoID: repoID}
+	run := &allowFrogbotWorkflowRun{owner: owner, repoID: repoID}
 	// The flow and the rollback are each bounded, so a caller that waits longer than their sum always gets the final answer.
-	flowCtx, cancelFlow := context.WithTimeout(ctx, allowWorkflowsFlowTimeout)
+	flowCtx, cancelFlow := context.WithTimeout(ctx, allowFrogbotWorkflowFlowTimeout)
 	defer cancelFlow()
-	failedStep, err := client.applyAllowWorkflows(flowCtx, run)
+	failedStep, err := client.applyAllowFrogbotWorkflow(flowCtx, run)
 	if err == nil {
 		return nil
 	}
 
-	allowWorkflowsErr := &AllowWorkflowsError{Err: err, FailedStep: failedStep, RepoMayBeEnabled: run.repoAddPossiblyApplied}
+	allowFrogbotWorkflowErr := &AllowFrogbotWorkflowError{Err: err, FailedStep: failedStep, RepoMayBeEnabled: run.repoAddPossiblyApplied}
 	if run.reposModeSwitched || run.actionsModeSwitched || run.actionsPatternsWritten {
-		allowWorkflowsErr.RolledBack, allowWorkflowsErr.RestoreErrs = client.rollbackAllowWorkflows(run)
+		allowFrogbotWorkflowErr.RolledBack, allowFrogbotWorkflowErr.RestoreErrs = client.rollbackAllowFrogbotWorkflow(run)
 	}
-	return allowWorkflowsErr
+	return allowFrogbotWorkflowErr
 }
 
-func (e *AllowWorkflowsError) Error() string {
+func (e *AllowFrogbotWorkflowError) Error() string {
 	rolledBack := "nothing"
 	switch {
 	case len(e.RolledBack) > 0:
@@ -1408,18 +1408,18 @@ func (e *AllowWorkflowsError) Error() string {
 	return strings.ReplaceAll(errors.Join(errs...).Error(), "\n", "; ")
 }
 
-func (e *AllowWorkflowsError) Unwrap() []error {
+func (e *AllowFrogbotWorkflowError) Unwrap() []error {
 	return append([]error{e.Err}, e.RestoreErrs...)
 }
 
-func (client *GitHubClient) applyAllowWorkflows(ctx context.Context, run *allowWorkflowsRun) (string, error) {
+func (client *GitHubClient) applyAllowFrogbotWorkflow(ctx context.Context, run *allowFrogbotWorkflowRun) (string, error) {
 	permissions, err := client.readOrgPermissions(ctx, run)
 	if err != nil {
-		return allowWorkflowsStepGetPermissions, err
+		return allowFrogbotWorkflowStepGetPermissions, err
 	}
 	run.originalReposMode, run.originalActionsMode = permissions.GetEnabledRepositories(), permissions.GetAllowedActions()
 	if err = validateOrgPermissionsModes(run.originalReposMode, run.originalActionsMode); err != nil {
-		return allowWorkflowsStepGetPermissions, err
+		return allowFrogbotWorkflowStepGetPermissions, err
 	}
 	if run.originalReposMode == actionsModeAll && run.originalActionsMode == actionsModeAll {
 		return "", nil
@@ -1429,21 +1429,21 @@ func (client *GitHubClient) applyAllowWorkflows(ctx context.Context, run *allowW
 	if run.originalReposMode == actionsModeNone {
 		// GitHub omits allowed_actions while repos are none, so the actions rules below use the re-read.
 		currentReposMode = actionsModeSelected
-		applied, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		applied, err := client.runAllowFrogbotWorkflowSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 			_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{EnabledRepositories: github.Ptr(actionsModeSelected)})
 			return resp, err
 		})
 		run.reposModeSwitched = applied
 		if err != nil {
-			return allowWorkflowsStepUpdatePermissions, err
+			return allowFrogbotWorkflowStepUpdatePermissions, err
 		}
 		permissions, err = client.readOrgPermissions(ctx, run)
 		if err != nil {
-			return allowWorkflowsStepGetPermissions, err
+			return allowFrogbotWorkflowStepGetPermissions, err
 		}
 		run.originalActionsMode = permissions.GetAllowedActions()
 		if err = validateOrgPermissionsModes(currentReposMode, run.originalActionsMode); err != nil {
-			return allowWorkflowsStepGetPermissions, err
+			return allowFrogbotWorkflowStepGetPermissions, err
 		}
 	}
 	if step, err := client.applyActionsPolicy(ctx, run, currentReposMode); err != nil {
@@ -1453,18 +1453,18 @@ func (client *GitHubClient) applyAllowWorkflows(ctx context.Context, run *allowW
 	if currentReposMode == actionsModeSelected {
 		// Note: The repo addition is never rolled back even upon failure, as it might or might not apply.
 		// Worst case scenario - the repo is added to the list and installation failed, and upon re-install we get a no-op here.
-		run.repoAddPossiblyApplied, err = client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		run.repoAddPossiblyApplied, err = client.runAllowFrogbotWorkflowSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 			return client.ghClient.Actions.AddEnabledReposInOrg(ctx, run.owner, run.repoID)
 		})
 		if err != nil {
-			return allowWorkflowsStepEnableRepository, err
+			return allowFrogbotWorkflowStepEnableRepository, err
 		}
 	}
 
 	return "", nil
 }
 
-func (client *GitHubClient) applyActionsPolicy(ctx context.Context, run *allowWorkflowsRun, currentReposMode string) (string, error) {
+func (client *GitHubClient) applyActionsPolicy(ctx context.Context, run *allowFrogbotWorkflowRun, currentReposMode string) (string, error) {
 	switch run.originalActionsMode {
 	case actionsModeAll:
 		return "", nil
@@ -1472,7 +1472,7 @@ func (client *GitHubClient) applyActionsPolicy(ctx context.Context, run *allowWo
 		return client.mergeFrogbotPatternsAndUpdateActions(ctx, run)
 	}
 
-	applied, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+	applied, err := client.runAllowFrogbotWorkflowSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 		_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{
 			EnabledRepositories: github.Ptr(currentReposMode),
 			AllowedActions:      github.Ptr(actionsModeSelected),
@@ -1481,7 +1481,7 @@ func (client *GitHubClient) applyActionsPolicy(ctx context.Context, run *allowWo
 	})
 	run.actionsModeSwitched = applied
 	if err != nil {
-		return allowWorkflowsStepUpdatePermissions, err
+		return allowFrogbotWorkflowStepUpdatePermissions, err
 	}
 
 	// The switch to 'selected' includes GitHub-owned actions be default, so we turn it off explicitly.
@@ -1493,16 +1493,16 @@ func (client *GitHubClient) applyActionsPolicy(ctx context.Context, run *allowWo
 	return client.writeSelectedActions(ctx, run, fresh)
 }
 
-func (client *GitHubClient) mergeFrogbotPatternsAndUpdateActions(ctx context.Context, run *allowWorkflowsRun) (string, error) {
+func (client *GitHubClient) mergeFrogbotPatternsAndUpdateActions(ctx context.Context, run *allowFrogbotWorkflowRun) (string, error) {
 	var stored *github.ActionsAllowed
-	_, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+	_, err := client.runAllowFrogbotWorkflowSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 		var resp *github.Response
 		var err error
 		stored, resp, err = client.ghClient.Actions.GetActionsAllowed(ctx, run.owner)
 		return resp, err
 	})
 	if err != nil {
-		return allowWorkflowsStepGetSelected, err
+		return allowFrogbotWorkflowStepGetSelected, err
 	}
 	run.originalSelectedActions = stored
 
@@ -1524,21 +1524,21 @@ func (client *GitHubClient) mergeFrogbotPatternsAndUpdateActions(ctx context.Con
 	})
 }
 
-func (client *GitHubClient) writeSelectedActions(ctx context.Context, run *allowWorkflowsRun, body github.ActionsAllowed) (string, error) {
-	applied, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+func (client *GitHubClient) writeSelectedActions(ctx context.Context, run *allowFrogbotWorkflowRun, body github.ActionsAllowed) (string, error) {
+	applied, err := client.runAllowFrogbotWorkflowSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 		_, resp, err := client.ghClient.Actions.EditActionsAllowed(ctx, run.owner, body)
 		return resp, err
 	})
 	run.actionsPatternsWritten = applied
 	if err != nil {
-		return allowWorkflowsStepUpdateSelected, err
+		return allowFrogbotWorkflowStepUpdateSelected, err
 	}
 	return "", nil
 }
 
-func (client *GitHubClient) readOrgPermissions(ctx context.Context, run *allowWorkflowsRun) (*github.ActionsPermissions, error) {
+func (client *GitHubClient) readOrgPermissions(ctx context.Context, run *allowFrogbotWorkflowRun) (*github.ActionsPermissions, error) {
 	var perms *github.ActionsPermissions
-	_, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+	_, err := client.runAllowFrogbotWorkflowSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 		var resp *github.Response
 		var err error
 		perms, resp, err = client.ghClient.Actions.GetActionsPermissions(ctx, run.owner)
@@ -1563,15 +1563,15 @@ func validateOrgPermissionsModes(reposMode, actionsMode string) error {
 }
 
 // possiblyApplied is sticky: any attempt with an unknown outcome keeps it set, so a later refusal does not clear it.
-func (client *GitHubClient) runAllowWorkflowsSubCall(ctx context.Context, call func(ctx context.Context) (*github.Response, error)) (possiblyApplied bool, err error) {
+func (client *GitHubClient) runAllowFrogbotWorkflowSubCall(ctx context.Context, call func(ctx context.Context) (*github.Response, error)) (possiblyApplied bool, err error) {
 	// No log lines here: central-integration builds the client with vcsutils.EmptyLogger. Details travel in the returned error only.
 	executor := vcsutils.RetryExecutor{
-		MaxRetries:               allowWorkflowsMaxAttempts - 1,
-		RetriesIntervalMilliSecs: allowWorkflowsRetryIntervalMilliSecs,
+		MaxRetries:               allowFrogbotWorkflowMaxAttempts - 1,
+		RetriesIntervalMilliSecs: allowFrogbotWorkflowRetryIntervalMilliSecs,
 		Logger:                   vcsutils.EmptyLogger{},
 	}
 	executor.ExecutionHandler = func() (bool, error) {
-		attemptCtx, cancel := context.WithTimeout(ctx, allowWorkflowsAttemptTimeout)
+		attemptCtx, cancel := context.WithTimeout(ctx, allowFrogbotWorkflowAttemptTimeout)
 		defer cancel()
 		callErr := client.runWithRateLimitRetries(func() (*github.Response, error) { return call(attemptCtx) })
 		if callErr == nil {
@@ -1603,14 +1603,14 @@ func isGitHubRefusal(err error) bool {
 	return errors.As(err, &errResp) && errResp.Response != nil && errResp.Response.StatusCode < http.StatusInternalServerError
 }
 
-// rollbackAllowWorkflows runs on a fresh context, so the install's cancellation can't stop it.
-func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succeeded []string, restoreErrs []error) {
-	ctx, cancel := context.WithTimeout(context.Background(), allowWorkflowsRollbackTimeout)
+// rollbackAllowFrogbotWorkflow runs on a fresh context, so the install's cancellation can't stop it.
+func (client *GitHubClient) rollbackAllowFrogbotWorkflow(run *allowFrogbotWorkflowRun) (succeeded []string, restoreErrs []error) {
+	ctx, cancel := context.WithTimeout(context.Background(), allowFrogbotWorkflowRollbackTimeout)
 	defer cancel()
 
 	// GitHub returns 409 for enabled_repositories=none together with allowed_actions, but keeps allowed_actions value while repos are 'none'.
 	// So the allow list is restored first (accepted only while allowed_actions is 'selected'), then allowed_actions, then enabled_repositories alone and last.
-	var restores []allowWorkflowsRestore
+	var restores []allowFrogbotWorkflowRestore
 	if run.originalActionsMode == actionsModeSelected && run.actionsPatternsWritten && run.originalSelectedActions != nil {
 		restores = append(restores, client.patternsRestore(run))
 	}
@@ -1621,8 +1621,8 @@ func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succ
 			// enabled_repositories must be 'selected' in order to change actions mode, or GitHub rejects the call.
 			reposMode = actionsModeSelected
 		}
-		restores = append(restores, allowWorkflowsRestore{
-			name: allowWorkflowsRestoreActionsMode,
+		restores = append(restores, allowFrogbotWorkflowRestore{
+			name: allowFrogbotWorkflowRestoreActionsMode,
 			call: func(ctx context.Context) (*github.Response, error) {
 				_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{
 					EnabledRepositories: github.Ptr(reposMode),
@@ -1634,8 +1634,8 @@ func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succ
 	}
 
 	if run.reposModeSwitched {
-		restores = append(restores, allowWorkflowsRestore{
-			name: allowWorkflowsRestoreReposMode,
+		restores = append(restores, allowFrogbotWorkflowRestore{
+			name: allowFrogbotWorkflowRestoreReposMode,
 			call: func(ctx context.Context) (*github.Response, error) {
 				_, resp, err := client.ghClient.Actions.EditActionsPermissions(ctx, run.owner, github.ActionsPermissions{EnabledRepositories: github.Ptr(run.originalReposMode)})
 				return resp, err
@@ -1649,7 +1649,7 @@ func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succ
 
 	for _, restore := range restores {
 		attempts := 0
-		_, err := client.runAllowWorkflowsSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
+		_, err := client.runAllowFrogbotWorkflowSubCall(ctx, func(ctx context.Context) (*github.Response, error) {
 			attempts++
 			return restore.call(ctx)
 		})
@@ -1663,7 +1663,7 @@ func (client *GitHubClient) rollbackAllowWorkflows(run *allowWorkflowsRun) (succ
 	return succeeded, restoreErrs
 }
 
-func (client *GitHubClient) patternsRestore(run *allowWorkflowsRun) allowWorkflowsRestore {
+func (client *GitHubClient) patternsRestore(run *allowFrogbotWorkflowRun) allowFrogbotWorkflowRestore {
 	stored := run.originalSelectedActions
 	// go-github drops an empty patterns_allowed, and GitHub would then keep our patterns, so the list is sent explicitly.
 	patterns := stored.PatternsAllowed
@@ -1673,8 +1673,8 @@ func (client *GitHubClient) patternsRestore(run *allowWorkflowsRun) allowWorkflo
 
 	// The restore replaces the whole list, so an admin edit made mid-flow is lost. GitHub offers no conditional write to prevent this.
 	body := selectedActionsRestoreBody{GithubOwnedAllowed: stored.GithubOwnedAllowed, VerifiedAllowed: stored.VerifiedAllowed, PatternsAllowed: patterns}
-	return allowWorkflowsRestore{
-		name: allowWorkflowsRestorePatterns,
+	return allowFrogbotWorkflowRestore{
+		name: allowFrogbotWorkflowRestorePatterns,
 		call: func(ctx context.Context) (*github.Response, error) {
 			req, err := client.ghClient.NewRequest(http.MethodPut, fmt.Sprintf(selectedActionsPathFormat, run.owner), body)
 			if err != nil {

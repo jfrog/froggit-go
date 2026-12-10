@@ -935,18 +935,18 @@ owner := "jfrog"
 // GitHub's numeric repository ID
 repoID := int64(123456)
 
-// Allow workflows for the repository
-err = client.AllowWorkflows(ctx, owner, repoID)
+// Allow the Frogbot workflows for the repository, without overwriting the organization's Actions policy
+err = client.AllowFrogbotWorkflow(ctx, owner, repoID)
 
-// A failure is returned as *vcsclient.AllowWorkflowsError. A non-empty RestoreErrs means
+// A failure is returned as *vcsclient.AllowFrogbotWorkflowError. A non-empty RestoreErrs means
 // the organization may be left changed because a restore failed.
-var allowErr *vcsclient.AllowWorkflowsError
+var allowErr *vcsclient.AllowFrogbotWorkflowError
 if errors.As(err, &allowErr) && len(allowErr.RestoreErrs) > 0 {
 	// ...
 }
 ```
 
-`AllowWorkflowsDeprecated(ctx, owner)` is the previous behavior, kept for callers that cannot provide a repository ID. It sets both the allowed actions and the enabled repositories of the whole organization to `all`, overwriting the organization's policy.
+`AllowWorkflows(ctx, owner)` is the original method, unchanged, for callers that cannot provide a repository ID. It sets both the allowed actions and the enabled repositories of the whole organization to `all`, overwriting the organization's policy.
 
 #### Add Organization Secret
 
