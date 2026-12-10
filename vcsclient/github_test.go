@@ -2501,9 +2501,43 @@ func TestAllowFrogbotWorkflowError(t *testing.T) {
 	}
 }
 
+func TestGitHubClient_AllowFrogbotWorkflow_AcceptsValidOwnerNames(t *testing.T) {
+	tests := []string{
+		"jfrog",
+		"a",
+		"A1b2",
+		"my-org",
+		"my-org-2",
+		"a--b",
+		"-legacy-",
+		"octocat_acme",
+		"123456",
+		strings.Repeat("a", 39),
+	}
+	for _, owner := range tests {
+		t.Run(owner, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"enabled_repositories":"all","allowed_actions":"all"}`))
+			}))
+			defer server.Close()
+			client, err := NewGitHubClient(VcsInfo{APIEndpoint: server.URL, Token: token, DisableRateLimitRetries: true}, vcsutils.EmptyLogger{})
+			require.NoError(t, err)
+
+			assert.NoError(t, client.AllowFrogbotWorkflow(context.Background(), owner, allowFrogbotWorkflowRepoID))
+		})
+	}
+}
+
 func TestGitHubClient_AllowFrogbotWorkflow_RejectsInvalidInput(t *testing.T) {
 	tests := []allowFrogbotWorkflowCase{
 		{name: "owner is blank -> rejected before any call", owner: " ", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"required parameter 'owner' is missing"}},
+		{name: "owner has a slash -> rejected before any call", owner: "a/b", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a question mark -> rejected before any call", owner: "x?y", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner is a dot segment -> rejected before any call", owner: "..", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a space -> rejected before any call", owner: "my org", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a percent sign -> rejected before any call", owner: "a%2Fb", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
+		{name: "owner has a hash -> rejected before any call", owner: "a#b", repoID: allowFrogbotWorkflowRepoID, msgs: []string{"'owner' contains characters"}},
 		{name: "repoID is 0 -> rejected before any call", owner: owner, repoID: 0, msgs: []string{"'repoID' must be positive"}},
 		{name: "repoID is negative -> rejected before any call", owner: owner, repoID: -1, msgs: []string{"'repoID' must be positive"}},
 		{name: "Invalid repoMode -> fails with no writes", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("bogus", "all")}}, want: []string{allowFrogbotWorkflowGetPerms},
