@@ -102,7 +102,7 @@ var githubOwnerPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // Overridden only by tests.
 var (
-	allowFrogbotWorkflowRetryIntervalMilliSecs = 500
+	allowFrogbotWorkflowRetryIntervalMilliSecs = 3000
 	allowFrogbotWorkflowAttemptTimeout         = 7 * time.Second
 	allowFrogbotWorkflowRollbackTimeout        = 35 * time.Second
 	allowFrogbotWorkflowFlowTimeout            = 47 * time.Second
@@ -1616,7 +1616,8 @@ func isGitHubRefusal(err error) bool {
 		return true
 	}
 	var errResp *github.ErrorResponse
-	return errors.As(err, &errResp) && errResp.Response != nil && errResp.Response.StatusCode < http.StatusInternalServerError
+	// A 409 is retried: after a timed-out attempt GitHub may still be processing it and rejects the next attempt until it finishes.
+	return errors.As(err, &errResp) && errResp.Response != nil && errResp.Response.StatusCode < http.StatusInternalServerError && errResp.Response.StatusCode != http.StatusConflict
 }
 
 // rollbackAllowFrogbotWorkflow runs on a fresh context, so the install's cancellation can't stop it.

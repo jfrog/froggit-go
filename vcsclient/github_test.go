@@ -62,6 +62,7 @@ const (
 var (
 	allowFrogbotWorkflowStored        = allowFrogbotWorkflowReply{body: allowFrogbotWorkflowStoredBody}
 	allowFrogbotWorkflowErr5          = allowFrogbotWorkflowReply{status: http.StatusInternalServerError, body: `{"message":"boom"}`}
+	allowFrogbotWorkflowConflict      = allowFrogbotWorkflowReply{status: http.StatusConflict, body: `{"message":"conflict"}`}
 	allowFrogbotWorkflowRefused       = allowFrogbotWorkflowReply{status: http.StatusForbidden, body: allowFrogbotWorkflowRefusedBody}
 	allowFrogbotWorkflowUnprocessable = allowFrogbotWorkflowReply{status: http.StatusUnprocessableEntity, body: allowFrogbotWorkflowRefusedBody}
 	allowFrogbotWorkflowHold          = allowFrogbotWorkflowReply{hold: true}
@@ -2695,6 +2696,14 @@ func TestGitHubClient_AllowFrogbotWorkflow_Retries(t *testing.T) {
 			want:       allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowGetPerms),
 			msgs:       []string{"failed step: get permissions", "rolled back: nothing"},
 			wantStatus: http.StatusInternalServerError},
+		{name: "reposMode=all, actionsMode=selected, patterns write gets 409 then succeeds -> retried, no rollback", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowConflict, {}}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallMerged}},
+		{name: "reposMode=all, actionsMode=selected, patterns write times out, then gets 409, then succeeds -> retried, no rollback", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: {allowFrogbotWorkflowHold, allowFrogbotWorkflowConflict, {}}},
+			want: []string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallMerged, allowFrogbotWorkflowCallMerged}, attemptTimeout: allowFrogbotWorkflowTimeoutCaseLimit},
+		{name: "reposMode=all, actionsMode=selected, patterns write gets 409 on all 3 attempts -> fails after 3 attempts and restores the original patterns", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowPermissionsReply("all", "selected")}, allowFrogbotWorkflowGetSelected: {allowFrogbotWorkflowStored}, allowFrogbotWorkflowPutSelected: allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowConflict)},
+			want:       append([]string{allowFrogbotWorkflowGetPerms, allowFrogbotWorkflowGetSelected}, append(allowFrogbotWorkflowRepeat(3, allowFrogbotWorkflowCallMerged), allowFrogbotWorkflowCallOriginal)...),
+			msgs:       []string{"attempt 1 failed after", "failed step: update selected actions", "rolled back: patterns"},
+			wantStatus: http.StatusConflict},
 		{name: "first read refused (403) -> not retried", replies: allowFrogbotWorkflowReplies{allowFrogbotWorkflowGetPerms: {allowFrogbotWorkflowRefused}},
 			want:       []string{allowFrogbotWorkflowGetPerms},
 			msgs:       []string{"failed step: get permissions", "rolled back: nothing"},
