@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -94,6 +95,10 @@ type selectedActionsRestoreBody struct {
 }
 
 var rateLimitRetryStatuses = []int{http.StatusForbidden, http.StatusTooManyRequests}
+
+// GitHub user and organization names: letters, digits and hyphens; Enterprise Managed User logins also contain an underscore.
+// '/', '?', '#', '.' and '%' are excluded because go-github puts the owner into the request path unescaped.
+var githubOwnerPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // Overridden only by tests.
 var (
@@ -1372,6 +1377,9 @@ func (client *GitHubClient) AllowWorkflows(ctx context.Context, owner string) er
 func (client *GitHubClient) AllowFrogbotWorkflow(ctx context.Context, owner string, repoID int64) error {
 	if err := validateParametersNotBlank(map[string]string{"owner": owner}); err != nil {
 		return err
+	}
+	if !githubOwnerPattern.MatchString(owner) {
+		return fmt.Errorf("validation failed: parameter 'owner' contains characters that GitHub does not allow in an owner name")
 	}
 	if repoID <= 0 {
 		return fmt.Errorf("validation failed: required parameter 'repoID' must be positive")
