@@ -397,8 +397,9 @@ type VcsClient interface {
 	// CreateBranch creates a new branch in the specified repository using the provided source branch as a base.
 	CreateBranch(ctx context.Context, owner, repository, sourceBranch, newBranch string) error
 
-	// AllowFrogbotWorkflow enables GitHub Actions for the repository and allows the two Frogbot actions without weakening the
-	// organization policy; if the call fails it attempts to restore the policy and reports any restore that failed.
+	// AllowFrogbotWorkflow adds the repository to the organization's enabled repositories list and allows the two actions
+	// required for Frogbot without weakening the organization policy. A repository's own Actions setting is not changed.
+	// If the call fails it attempts to restore the policy and reports any restore that failed.
 	// A failure after the input was validated is returned as *AllowFrogbotWorkflowError (use errors.As); a non-empty RestoreErrs
 	// means a restore failed, so the organization may be left changed.
 	AllowFrogbotWorkflow(ctx context.Context, owner string, repoID int64) error
